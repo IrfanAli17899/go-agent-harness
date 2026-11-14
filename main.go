@@ -19,6 +19,7 @@ type Message struct {
 
 type Request struct {
 	Model     string    `json:"model"`
+	System    string    `json:"system,omitempty"`
 	MaxTokens int       `json:"max_tokens"`
 	Messages  []Message `json:"messages"`
 }
@@ -52,6 +53,7 @@ func (r *Response) Text() string {
 
 func main() {
 	m := flag.String("m", "claude-opus-5-5", "<model-name>")
+	s := flag.String("s", "", "<system-prompt>")
 	flag.Parse()
 
 	history := []Message{}
@@ -86,7 +88,7 @@ func main() {
 		}
 
 		user := Message{Role: "user", Content: line}
-		r, err := send(url, ak, *m, append(history, user))
+		r, err := send(url, ak, *m, *s, append(history, user))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "request error:", err)
 			continue
@@ -114,8 +116,8 @@ func main() {
 
 }
 
-func send(url, key, model string, history []Message) (*Response, error) {
-	b := Request{Model: model, MaxTokens: 16000, Messages: history}
+func send(url, key, model, system string, messages []Message) (*Response, error) {
+	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system}
 	bm, err := json.Marshal(b)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
