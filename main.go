@@ -42,12 +42,15 @@ type Usage struct {
 func main() {
 	m := flag.String("m", "claude-opus-5-5", "<model-name>")
 	flag.Parse()
+	history := []Message{}
+
 	p := flag.Arg(0)
 
 	if strings.TrimSpace(p) == "" || flag.NArg() != 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
+	history = append(history, Message{Role: "user", Content: p})
 
 	ak := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
 	if ak == "" {
@@ -61,44 +64,9 @@ func main() {
 	}
 	url := strings.TrimRight(base, "/") + "/v1/messages"
 
-	b := Request{Model: *m, MaxTokens: 16000, Messages: []Message{{Role: "user", Content: p}}}
-	bm, err := json.Marshal(b)
+	r, err := send(url, ak, *m, history)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "encode request:", err)
-		os.Exit(1)
-	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewReader(bm))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "build request:", err)
-		os.Exit(1)
-	}
-	req.Header.Set("x-api-key", ak)
-	req.Header.Set("anthropic-version", "2026-10-21")
-	req.Header.Set("content-type", "application/json")
-
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "send request:", err)
-		os.Exit(1)
-	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(res.Body)
-
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "read response:", err)
-		os.Exit(1)
-	}
-
-	if res.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "request failed:", res.StatusCode, string(data))
-		os.Exit(1)
-	}
-
-	var r Response
-
-	if err := json.Unmarshal(data, &r); err != nil {
-		fmt.Fprintln(os.Stderr, "error parsing response:", res.StatusCode, string(data))
+		fmt.Fprintln(os.Stderr, "request error:", err)
 		os.Exit(1)
 	}
 
@@ -113,4 +81,41 @@ func main() {
 	}
 
 	fmt.Fprintf(os.Stderr, "\nUsage: input tokens: %d output tokens: %d\n", r.Usage.InputTokens, r.Usage.OutputTokens)
+}
+
+func send(url, key, model string, history []Message) (*Response, error) {
+	b := Request{Model: model, MaxTokens: 16000, Messages: history}
+	bm, err := json.Marshal(b)
+	if err != nil {
+		return nil, fmt.Errorf("encode request: %w", err)
+	}
+
+	req, err := http.NewRequest("POST", url, bytes.NewReader(bm))
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("x-api-key", key)
+	req.Header.Set("anthropic-version", "2026-10-21")
+	req.Header.Set("content-type", "application/json")
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+	defer res.Body.Close()
+
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("API error %d: %s", res.StatusCode, data)
+	}
+
+	var r Response
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	return &r, nil
 }
