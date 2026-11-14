@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -39,18 +40,21 @@ type Usage struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
+func (r *Response) Text() string {
+	var t strings.Builder
+	for _, b := range r.Content {
+		if b.Type == "text" {
+			t.WriteString(b.Text)
+		}
+	}
+	return t.String()
+}
+
 func main() {
 	m := flag.String("m", "claude-opus-5-5", "<model-name>")
 	flag.Parse()
+
 	history := []Message{}
-
-	p := flag.Arg(0)
-
-	if strings.TrimSpace(p) == "" || flag.NArg() != 1 {
-		flag.Usage()
-		os.Exit(2)
-	}
-	history = append(history, Message{Role: "user", Content: p})
 
 	ak := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
 	if ak == "" {
@@ -64,23 +68,50 @@ func main() {
 	}
 	url := strings.TrimRight(base, "/") + "/v1/messages"
 
-	r, err := send(url, ak, *m, history)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "request error:", err)
+	scanner := bufio.NewScanner(os.Stdin)
+
+	for {
+		fmt.Fprint(os.Stderr, "> ")
+		if !scanner.Scan() {
+			fmt.Fprintln(os.Stderr)
+			break
+		}
+
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if line == "exit" {
+			break
+		}
+
+		user := Message{Role: "user", Content: line}
+		r, err := send(url, ak, *m, append(history, user))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "request error:", err)
+			continue
+		}
+
+		reply := r.Text()
+		if r.StopReason == "max_tokens" {
+			fmt.Fprintln(os.Stderr, "warning: answer cut off (hit max_tokens)")
+		}
+		if reply == "" {
+			fmt.Fprintln(os.Stderr, "empty reply, the model used all its tokens thinking; message not saved")
+			continue
+		}
+
+		fmt.Println(reply)
+		history = append(history, user, Message{Role: "assistant", Content: reply})
+
+		fmt.Fprintf(os.Stderr, "\nStop Reason: %s\nUsage: input tokens: %d output tokens: %d\n\n", r.StopReason, r.Usage.InputTokens, r.Usage.OutputTokens)
+	}
+
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "Scanning err:", err)
 		os.Exit(1)
 	}
 
-	for _, v := range r.Content {
-		if v.Type == "text" {
-			fmt.Println(v.Text)
-		}
-	}
-	fmt.Fprintf(os.Stderr, "\nStop Reason: %s\n", r.StopReason)
-	if r.StopReason == "max_tokens" {
-		fmt.Fprintln(os.Stderr, "warning: answer cut off (hit max_tokens)")
-	}
-
-	fmt.Fprintf(os.Stderr, "\nUsage: input tokens: %d output tokens: %d\n", r.Usage.InputTokens, r.Usage.OutputTokens)
 }
 
 func send(url, key, model string, history []Message) (*Response, error) {
