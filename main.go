@@ -26,7 +26,8 @@ type Request struct {
 	Thinking  Thinking  `json:"thinking,omitzero"`
 }
 type Thinking struct {
-	Type string `json:"type"`
+	Type    string `json:"type"`
+	Display string `json:"display,omitempty"`
 }
 
 type Response struct {
@@ -84,7 +85,7 @@ func (r *Response) Text() string {
 }
 
 func main() {
-	m := flag.String("model", "claude-opus-5-5", "<model-name>")
+	m := flag.String("model", "claude-haiku-5-5", "<model-name>")
 	s := flag.String("system", "", "<system-prompt>")
 	t := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
 	flag.Parse()
@@ -173,7 +174,7 @@ func main() {
 func send(url, key, model, system string, thinking bool, messages []Message, onDelta func(Kind, string)) (*Response, error) {
 	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system, Stream: true}
 	if thinking {
-		b.Thinking = Thinking{Type: "adaptive"}
+		b.Thinking = Thinking{Type: "adaptive", Display: "summarized"}
 	}
 	bm, err := json.Marshal(b)
 	if err != nil {
@@ -225,9 +226,15 @@ func send(url, key, model, system string, thinking bool, messages []Message, onD
 		case "content_block_delta":
 			switch ev.Delta.Type {
 			case "text_delta":
+				if ev.Delta.Text == "" {
+					continue
+				}
 				onDelta(KindText, ev.Delta.Text)
 				text.WriteString(ev.Delta.Text)
 			case "thinking_delta":
+				if ev.Delta.Thinking == "" {
+					continue
+				}
 				onDelta(KindThinking, ev.Delta.Thinking)
 			}
 		case "message_delta":
