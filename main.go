@@ -105,6 +105,7 @@ func main() {
 	url := strings.TrimRight(base, "/") + "/v1/messages"
 
 	scanner := bufio.NewScanner(os.Stdin)
+	var turn, totalIn, totalOut int
 
 	for {
 		fmt.Fprint(os.Stderr, "> ")
@@ -150,6 +151,17 @@ func main() {
 			continue
 		}
 
+		turn++
+		totalIn += r.Usage.InputTokens
+		totalOut += r.Usage.OutputTokens
+
+		fmt.Fprintf(os.Stderr, "\n[turn %d] in %d  out %d  |  session: in %d  out %d\n\n",
+			turn, r.Usage.InputTokens, r.Usage.OutputTokens, totalIn, totalOut)
+
+		if r.StopReason != "end_turn" && r.StopReason != "max_tokens" {
+			fmt.Fprintln(os.Stderr, "stop reason:", r.StopReason)
+		}
+
 		reply := r.Text()
 		if r.StopReason == "max_tokens" {
 			fmt.Fprintln(os.Stderr, "warning: answer cut off (hit max_tokens)")
@@ -160,8 +172,6 @@ func main() {
 		}
 
 		history = append(history, user, Message{Role: "assistant", Content: reply})
-
-		fmt.Fprintf(os.Stderr, "\nStop Reason: %s\nUsage: input tokens: %d output tokens: %d\n\n", r.StopReason, r.Usage.InputTokens, r.Usage.OutputTokens)
 	}
 
 	if err := scanner.Err(); err != nil {
