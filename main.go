@@ -23,6 +23,10 @@ type Request struct {
 	MaxTokens int       `json:"max_tokens"`
 	Messages  []Message `json:"messages"`
 	Stream    bool      `json:"stream,omitempty"`
+	Thinking  Thinking  `json:"thinking,omitzero"`
+}
+type Thinking struct {
+	Type string `json:"type"`
 }
 
 type Response struct {
@@ -43,6 +47,14 @@ type Usage struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
+type Kind int
+
+const (
+	KindNone Kind = iota
+	KindThinking
+	KindText
+)
+
 type Event struct {
 	Type    string `json:"type"`
 	Message struct {
@@ -51,6 +63,7 @@ type Event struct {
 	Delta struct {
 		Type       string `json:"type"`
 		Text       string `json:"text"`
+		Thinking   string `json:"thinking"`
 		StopReason string `json:"stop_reason"`
 	} `json:"delta"`
 	Usage Usage `json:"usage"`
@@ -71,8 +84,9 @@ func (r *Response) Text() string {
 }
 
 func main() {
-	m := flag.String("m", "claude-opus-5-5", "<model-name>")
-	s := flag.String("s", "", "<system-prompt>")
+	m := flag.String("model", "claude-opus-5-5", "<model-name>")
+	s := flag.String("system", "", "<system-prompt>")
+	t := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
 	flag.Parse()
 
 	history := []Message{}
@@ -107,9 +121,27 @@ func main() {
 		}
 
 		user := Message{Role: "user", Content: line}
-		r, err := send(url, ak, *m, *s, append(history, user), func(s string) {
-			fmt.Print(s)
-		})
+		lastKind := KindNone
+		r, err := send(url, ak, *m, *s, *t, append(history, user),
+			func(kind Kind, chunk string) {
+				if kind != lastKind {
+					if lastKind != KindNone {
+						fmt.Fprintln(os.Stderr)
+					}
+					if kind == KindThinking {
+						fmt.Fprint(os.Stderr, "\033[2mThinking: \033[0m")
+					}
+					lastKind = kind
+				}
+
+				switch kind {
+				case KindThinking:
+					fmt.Fprint(os.Stderr, "\033[2m"+chunk+"\033[0m")
+				case KindText:
+					fmt.Print(chunk)
+				}
+
+			})
 
 		fmt.Println() // adding a new line
 		if err != nil {
@@ -138,8 +170,11 @@ func main() {
 
 }
 
-func send(url, key, model, system string, messages []Message, onText func(string)) (*Response, error) {
+func send(url, key, model, system string, thinking bool, messages []Message, onDelta func(Kind, string)) (*Response, error) {
 	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system, Stream: true}
+	if thinking {
+		b.Thinking = Thinking{Type: "adaptive"}
+	}
 	bm, err := json.Marshal(b)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
@@ -188,9 +223,12 @@ func send(url, key, model, system string, messages []Message, onText func(string
 		case "message_start":
 			r.Usage.InputTokens = ev.Message.Usage.InputTokens
 		case "content_block_delta":
-			if ev.Delta.Type == "text_delta" {
-				onText(ev.Delta.Text)
+			switch ev.Delta.Type {
+			case "text_delta":
+				onDelta(KindText, ev.Delta.Text)
 				text.WriteString(ev.Delta.Text)
+			case "thinking_delta":
+				onDelta(KindThinking, ev.Delta.Thinking)
 			}
 		case "message_delta":
 			r.StopReason = ev.Delta.StopReason
