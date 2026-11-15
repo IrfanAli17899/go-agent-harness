@@ -337,6 +337,9 @@ func (s *Session) send(b Request, onDelta func(Kind, string)) (*Response, error)
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("API Scanning err: %w", err)
 	}
+	if r.StopReason == "" {
+		return nil, errors.New("stream ended early: no stop_reason")
+	}
 	return &r, nil
 }
 
