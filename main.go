@@ -22,7 +22,9 @@ type Request struct {
 	System    string    `json:"system,omitempty"`
 	MaxTokens int       `json:"max_tokens"`
 	Messages  []Message `json:"messages"`
+	Stream    bool      `json:"stream,omitempty"`
 }
+
 type Response struct {
 	Model      string  `json:"model"`
 	StopReason string  `json:"stop_reason"`
@@ -39,6 +41,23 @@ type Block struct {
 type Usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
+}
+
+type Event struct {
+	Type    string `json:"type"`
+	Message struct {
+		Usage Usage `json:"usage"`
+	} `json:"message"`
+	Delta struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage Usage `json:"usage"`
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 func (r *Response) Text() string {
@@ -88,7 +107,11 @@ func main() {
 		}
 
 		user := Message{Role: "user", Content: line}
-		r, err := send(url, ak, *m, *s, append(history, user))
+		r, err := send(url, ak, *m, *s, append(history, user), func(s string) {
+			fmt.Print(s)
+		})
+
+		fmt.Println() // adding a new line
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "request error:", err)
 			continue
@@ -103,7 +126,6 @@ func main() {
 			continue
 		}
 
-		fmt.Println(reply)
 		history = append(history, user, Message{Role: "assistant", Content: reply})
 
 		fmt.Fprintf(os.Stderr, "\nStop Reason: %s\nUsage: input tokens: %d output tokens: %d\n\n", r.StopReason, r.Usage.InputTokens, r.Usage.OutputTokens)
@@ -116,8 +138,8 @@ func main() {
 
 }
 
-func send(url, key, model, system string, messages []Message) (*Response, error) {
-	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system}
+func send(url, key, model, system string, messages []Message, onText func(string)) (*Response, error) {
+	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system, Stream: true}
 	bm, err := json.Marshal(b)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
@@ -137,18 +159,49 @@ func send(url, key, model, system string, messages []Message) (*Response, error)
 	}
 	defer res.Body.Close()
 
-	data, err := io.ReadAll(res.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-
 	if res.StatusCode != http.StatusOK {
+		data, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("read response: %w", err)
+		}
 		return nil, fmt.Errorf("API error %d: %s", res.StatusCode, data)
 	}
 
+	var text strings.Builder
 	var r Response
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("parse response: %w", err)
+	sc := bufio.NewScanner(res.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for sc.Scan() {
+		line := sc.Text()
+		data, found := strings.CutPrefix(line, "data: ")
+		if !found {
+			continue
+		}
+
+		var ev Event
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return nil, fmt.Errorf("error in data parsing: %w", err)
+		}
+
+		switch ev.Type {
+		case "message_start":
+			r.Usage.InputTokens = ev.Message.Usage.InputTokens
+		case "content_block_delta":
+			if ev.Delta.Type == "text_delta" {
+				onText(ev.Delta.Text)
+				text.WriteString(ev.Delta.Text)
+			}
+		case "message_delta":
+			r.StopReason = ev.Delta.StopReason
+			r.Usage.OutputTokens = ev.Usage.OutputTokens
+		case "error":
+			return nil, fmt.Errorf("stream error %s: %s", ev.Error.Type, ev.Error.Message)
+		}
+	}
+	r.Content = []Block{{Type: "text", Text: text.String()}}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("API Scanning err: %w", err)
 	}
 	return &r, nil
 }
