@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,11 +21,12 @@ type Message struct {
 type Request struct {
 	Model     string    `json:"model"`
 	System    string    `json:"system,omitempty"`
-	MaxTokens int       `json:"max_tokens"`
+	MaxTokens int       `json:"max_tokens,omitempty"`
 	Messages  []Message `json:"messages"`
 	Stream    bool      `json:"stream,omitempty"`
 	Thinking  Thinking  `json:"thinking,omitzero"`
 }
+
 type Thinking struct {
 	Type    string `json:"type"`
 	Display string `json:"display,omitempty"`
@@ -37,6 +39,16 @@ type Response struct {
 	Content    []Block `json:"content"`
 }
 
+func (r *Response) Text() string {
+	var t strings.Builder
+	for _, b := range r.Content {
+		if b.Type == "text" {
+			t.WriteString(b.Text)
+		}
+	}
+	return t.String()
+}
+
 type Block struct {
 	Type     string `json:"type"`
 	Thinking string `json:"thinking"`
@@ -47,14 +59,6 @@ type Usage struct {
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 }
-
-type Kind int
-
-const (
-	KindNone Kind = iota
-	KindThinking
-	KindText
-)
 
 type Event struct {
 	Type    string `json:"type"`
@@ -74,26 +78,36 @@ type Event struct {
 	} `json:"error"`
 }
 
-func (r *Response) Text() string {
-	var t strings.Builder
-	for _, b := range r.Content {
-		if b.Type == "text" {
-			t.WriteString(b.Text)
-		}
-	}
-	return t.String()
+var errNoCountEndpoint = errors.New("count_tokens not supported by this server")
+
+// APIError is any non-200 reply. Check the status with errors.As.
+type APIError struct {
+	Status int
+	Body   []byte
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("API error %d: %s", e.Status, e.Body)
+}
+
+// Session is everything that lives across turns: config, history, and running totals.
+type Session struct {
+	base, key, model, system string
+	think                    bool
+	history                  []Message
+
+	turn, totalIn, totalOut int
+	countMissing            bool
 }
 
 func main() {
-	m := flag.String("model", "claude-haiku-5-5", "<model-name>")
-	s := flag.String("system", "", "<system-prompt>")
-	t := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
+	model := flag.String("model", "claude-haiku-5-5", "<model-name>")
+	system := flag.String("system", "", "<system-prompt>")
+	think := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
 	flag.Parse()
 
-	history := []Message{}
-
-	ak := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
-	if ak == "" {
+	key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	if key == "" {
 		fmt.Fprintln(os.Stderr, "ANTHROPIC_API_KEY is not set (export it in your shell)")
 		os.Exit(1)
 	}
@@ -102,11 +116,16 @@ func main() {
 	if base == "" {
 		base = "https://api.anthropic.com"
 	}
-	url := strings.TrimRight(base, "/") + "/v1/messages"
+
+	s := &Session{
+		base:   strings.TrimRight(base, "/"),
+		key:    key,
+		model:  *model,
+		system: *system,
+		think:  *think,
+	}
 
 	scanner := bufio.NewScanner(os.Stdin)
-	var turn, totalIn, totalOut int
-
 	for {
 		fmt.Fprint(os.Stderr, "> ")
 		if !scanner.Scan() {
@@ -122,80 +141,100 @@ func main() {
 			break
 		}
 
-		user := Message{Role: "user", Content: line}
-		lastKind := KindNone
-		r, err := send(url, ak, *m, *s, *t, append(history, user),
-			func(kind Kind, chunk string) {
-				if kind != lastKind {
-					if lastKind != KindNone {
-						fmt.Fprintln(os.Stderr)
-					}
-					if kind == KindThinking {
-						fmt.Fprint(os.Stderr, "\033[2mThinking: \033[0m")
-					}
-					lastKind = kind
-				}
-
-				switch kind {
-				case KindThinking:
-					fmt.Fprint(os.Stderr, "\033[2m"+chunk+"\033[0m")
-				case KindText:
-					fmt.Print(chunk)
-				}
-
-			})
-
-		fmt.Println() // adding a new line
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "request error:", err)
-			continue
+		cmd, arg, _ := strings.Cut(line, " ")
+		switch cmd {
+		case "/count":
+			s.count(strings.TrimSpace(arg))
+		default:
+			s.chat(line)
 		}
-
-		turn++
-		totalIn += r.Usage.InputTokens
-		totalOut += r.Usage.OutputTokens
-
-		fmt.Fprintf(os.Stderr, "\n[turn %d] in %d  out %d  |  session: in %d  out %d\n\n",
-			turn, r.Usage.InputTokens, r.Usage.OutputTokens, totalIn, totalOut)
-
-		if r.StopReason != "end_turn" && r.StopReason != "max_tokens" {
-			fmt.Fprintln(os.Stderr, "stop reason:", r.StopReason)
-		}
-
-		reply := r.Text()
-		if r.StopReason == "max_tokens" {
-			fmt.Fprintln(os.Stderr, "warning: answer cut off (hit max_tokens)")
-		}
-		if reply == "" {
-			fmt.Fprintln(os.Stderr, "empty reply, the model used all its tokens thinking; message not saved")
-			continue
-		}
-
-		history = append(history, user, Message{Role: "assistant", Content: reply})
 	}
 
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "Scanning err:", err)
 		os.Exit(1)
 	}
-
 }
 
-func send(url, key, model, system string, thinking bool, messages []Message, onDelta func(Kind, string)) (*Response, error) {
-	b := Request{Model: model, MaxTokens: 16000, Messages: messages, System: system, Stream: true}
-	if thinking {
+func (s *Session) chat(line string) {
+	b := s.request(line)
+	r, err := s.send(b, newPrinter())
+	fmt.Println()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "request error:", err)
+		return
+	}
+
+	s.turn++
+	s.totalIn += r.Usage.InputTokens
+	s.totalOut += r.Usage.OutputTokens
+	fmt.Fprintf(os.Stderr, "\n[turn %d] in %d  out %d  |  session: in %d  out %d\n\n",
+		s.turn, r.Usage.InputTokens, r.Usage.OutputTokens, s.totalIn, s.totalOut)
+
+	if r.StopReason != "end_turn" && r.StopReason != "max_tokens" {
+		fmt.Fprintln(os.Stderr, "stop reason:", r.StopReason)
+	}
+	if r.StopReason == "max_tokens" {
+		fmt.Fprintln(os.Stderr, "warning: answer cut off (hit max_tokens)")
+	}
+
+	reply := r.Text()
+	if reply == "" {
+		fmt.Fprintln(os.Stderr, "empty reply, the model used all its tokens thinking; message not saved")
+		return
+	}
+	s.history = append(b.Messages, Message{Role: "assistant", Content: reply})
+}
+
+func (s *Session) count(text string) {
+	if text == "" {
+		fmt.Fprintln(os.Stderr, "usage: /count <text>")
+		return
+	}
+	b := s.request(text)
+
+	n, method := 0, "count_tokens"
+	err := errNoCountEndpoint
+	if !s.countMissing {
+		n, err = s.countTokens(b)
+	}
+	if errors.Is(err, errNoCountEndpoint) {
+		s.countMissing = true
+		method = "probe, max_tokens:1"
+		n, err = s.probeTokens(b)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "count error:", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[count] %d tokens (%s)\n", n, method)
+}
+
+// request builds the body for history + one new user message, without sending it.
+func (s *Session) request(text string) Request {
+	b := Request{
+		Model:    s.model,
+		System:   s.system,
+		Messages: append(s.history, Message{Role: "user", Content: text}),
+	}
+	if s.think {
 		b.Thinking = Thinking{Type: "adaptive", Display: "summarized"}
 	}
-	bm, err := json.Marshal(b)
+	return b
+}
+
+// post sends body to base+path. It only returns a response on 200; anything else is an *APIError.
+func (s *Session) post(path string, body any) (*http.Response, error) {
+	bm, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", url, bytes.NewReader(bm))
+	req, err := http.NewRequest("POST", s.base+path, bytes.NewReader(bm))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
-	req.Header.Set("x-api-key", key)
+	req.Header.Set("x-api-key", s.key)
 	req.Header.Set("anthropic-version", "2026-10-21")
 	req.Header.Set("content-type", "application/json")
 
@@ -203,15 +242,45 @@ func send(url, key, model, system string, thinking bool, messages []Message, onD
 	if err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
-	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
+		defer res.Body.Close()
 		data, err := io.ReadAll(res.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read response: %w", err)
 		}
-		return nil, fmt.Errorf("API error %d: %s", res.StatusCode, data)
+		return nil, &APIError{Status: res.StatusCode, Body: data}
 	}
+	return res, nil
+}
+
+// postJSON sends in to base+path and decodes a 200 reply into out.
+func (s *Session) postJSON(path string, in, out any) error {
+	res, err := s.post(path, in)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+func (s *Session) send(b Request, onDelta func(Kind, string)) (*Response, error) {
+	b.MaxTokens = 16000
+	b.Stream = true
+
+	res, err := s.post("/v1/messages", b)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
 
 	var text strings.Builder
 	var r Response
@@ -259,4 +328,66 @@ func send(url, key, model, system string, thinking bool, messages []Message, onD
 		return nil, fmt.Errorf("API Scanning err: %w", err)
 	}
 	return &r, nil
+}
+
+// countTokens returns errNoCountEndpoint when the server lacks the endpoint.
+// LM Studio answers 200 with an error body, so a missing count means missing endpoint.
+func (s *Session) countTokens(b Request) (int, error) {
+	var out struct {
+		InputTokens int `json:"input_tokens"`
+	}
+	err := s.postJSON("/v1/messages/count_tokens", b, &out)
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return 0, errNoCountEndpoint
+	}
+	if err != nil {
+		return 0, err
+	}
+	if out.InputTokens == 0 {
+		return 0, errNoCountEndpoint
+	}
+	return out.InputTokens, nil
+}
+
+// probeTokens is a real, billed request: full input plus 1 output token.
+func (s *Session) probeTokens(b Request) (int, error) {
+	b.MaxTokens = 1
+	var r Response
+	if err := s.postJSON("/v1/messages", b, &r); err != nil {
+		return 0, err
+	}
+	return r.Usage.InputTokens, nil
+}
+
+type Kind int
+
+const (
+	KindNone Kind = iota
+	KindThinking
+	KindText
+)
+
+// newPrinter returns an onDelta callback: thinking dimmed on stderr, text on stdout.
+func newPrinter() func(Kind, string) {
+	lastKind := KindNone
+	return func(kind Kind, chunk string) {
+		if kind != lastKind {
+			if lastKind != KindNone {
+				fmt.Fprintln(os.Stderr)
+			}
+			if kind == KindThinking {
+				fmt.Fprint(os.Stderr, "\033[2mThinking: \033[0m")
+			}
+			lastKind = kind
+		}
+
+		switch kind {
+		case KindThinking:
+			fmt.Fprint(os.Stderr, "\033[2m"+chunk+"\033[0m")
+		case KindText:
+			fmt.Print(chunk)
+		}
+	}
 }
