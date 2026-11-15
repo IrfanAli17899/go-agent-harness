@@ -145,6 +145,8 @@ func main() {
 		switch cmd {
 		case "/count":
 			s.count(strings.TrimSpace(arg))
+		case "/reset":
+			s.reset()
 		default:
 			s.chat(line)
 		}
@@ -208,6 +210,14 @@ func (s *Session) count(text string) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "[count] %d tokens (%s)\n", n, method)
+}
+
+func (s *Session) reset() {
+	s.history = nil
+	s.turn = 0
+	s.totalIn = 0
+	s.totalOut = 0
+	fmt.Fprintln(os.Stderr, "[reset] history and totals cleared")
 }
 
 // request builds the body for history + one new user message, without sending it.
