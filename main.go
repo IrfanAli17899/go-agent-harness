@@ -93,18 +93,25 @@ func (e *APIError) Error() string {
 // Session is everything that lives across turns: config, history, and running totals.
 type Session struct {
 	base, key, model, system string
+	ctxLimit                 int
 	think                    bool
 	history                  []Message
 
-	turn, totalIn, totalOut int
-	countMissing            bool
+	turn, totalIn, totalOut, ctxUsed int
+	countMissing                     bool
 }
 
 func main() {
 	model := flag.String("model", "claude-haiku-5-5", "<model-name>")
 	system := flag.String("system", "", "<system-prompt>")
 	think := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
+	ctxLimit := flag.Int("ctx", 2000, "token budget for history before compaction (client-side)")
 	flag.Parse()
+
+	if *ctxLimit <= 0 {
+		fmt.Fprintln(os.Stderr, "-ctx must be greater than 0")
+		os.Exit(1)
+	}
 
 	key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
 	if key == "" {
@@ -118,11 +125,12 @@ func main() {
 	}
 
 	s := &Session{
-		base:   strings.TrimRight(base, "/"),
-		key:    key,
-		model:  *model,
-		system: *system,
-		think:  *think,
+		base:     strings.TrimRight(base, "/"),
+		key:      key,
+		model:    *model,
+		system:   *system,
+		think:    *think,
+		ctxLimit: *ctxLimit,
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
@@ -170,8 +178,10 @@ func (s *Session) chat(line string) {
 	s.turn++
 	s.totalIn += r.Usage.InputTokens
 	s.totalOut += r.Usage.OutputTokens
-	fmt.Fprintf(os.Stderr, "\n[turn %d] in %d  out %d  |  session: in %d  out %d\n\n",
-		s.turn, r.Usage.InputTokens, r.Usage.OutputTokens, s.totalIn, s.totalOut)
+	s.ctxUsed = r.Usage.InputTokens + r.Usage.OutputTokens
+	fmt.Fprintf(os.Stderr, "\n[turn %d] in %d  out %d  |  session: in %d  out %d  |  ctx %d/%d (%d%%)\n\n",
+		s.turn, r.Usage.InputTokens, r.Usage.OutputTokens, s.totalIn, s.totalOut,
+		s.ctxUsed, s.ctxLimit, s.ctxUsed*100/s.ctxLimit)
 
 	if r.StopReason != "end_turn" && r.StopReason != "max_tokens" {
 		fmt.Fprintln(os.Stderr, "stop reason:", r.StopReason)
@@ -217,6 +227,7 @@ func (s *Session) reset() {
 	s.turn = 0
 	s.totalIn = 0
 	s.totalOut = 0
+	s.ctxUsed = 0
 	fmt.Fprintln(os.Stderr, "[reset] history and totals cleared")
 }
 
