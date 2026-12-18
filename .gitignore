@@ -1,4 +1,5 @@
 .env
-anthropic-chat-cli
+/harness
+/cli
 haiku.txt
 docs/linkedin-draft.md
