@@ -1,3 +1,5 @@
+//go:build unix
+
 package tools
 
 import (
@@ -46,6 +48,9 @@ func TestBashDoesNotLeakSecretsFromEnv(t *testing.T) {
 	if strings.Contains(got, "should-not-leak") {
 		t.Errorf("secret reached the command:\n%s", got)
 	}
+	if !strings.Contains(got, "NO_COLOR=1") || !strings.Contains(got, "TERM=dumb") {
+		t.Error("commands must be asked for plain output")
+	}
 	if !strings.Contains(got, "path=set") {
 		t.Error("PATH must still be passed, or no command can be found")
 	}
@@ -54,13 +59,15 @@ func TestBashDoesNotLeakSecretsFromEnv(t *testing.T) {
 func TestBashTimeoutKillsChildren(t *testing.T) {
 	start := time.Now()
 	// The pipe keeps a child alive after bash itself would be killed.
-	_, err := runBash(t, Bash{Dir: t.TempDir(), Timeout: 300 * time.Millisecond}, "echo started; sleep 30 | cat")
+	b := Bash{Dir: t.TempDir(), Timeout: 300 * time.Millisecond}
+	_, err := runBash(t, b, "echo started; (sleep 1; touch survived) & sleep 30")
 	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "started") {
 		t.Errorf("err = %v, want a timeout with the partial output", err)
 	}
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("took %s; the timeout must stop the whole process group", took)
 	}
+	assertNoSurvivor(t, b.Dir)
 }
 
 func TestBashGetsNoInput(t *testing.T) {

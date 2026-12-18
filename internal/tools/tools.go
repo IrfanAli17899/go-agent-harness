@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 )
 
 // maxOutput caps what one tool call returns to the model, so a big file cannot flood the context.
@@ -27,4 +29,35 @@ func decode(input json.RawMessage, v any) error {
 		return fmt.Errorf("invalid input: %w", err)
 	}
 	return nil
+}
+
+// ansi matches terminal escape sequences: colors, cursor moves, line clears, titles.
+var ansi = regexp.MustCompile(`\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])`)
+
+// askedQuestion matches a last line that is an unanswered prompt: "Project name? › my-app",
+// "Continue? [y/N]", "Password:".
+var askedQuestion = regexp.MustCompile(`(?i)(\?\s*(›.*)?|\[y/n\]|\(y/n\)|password:)\s*$`)
+
+// annotate turns raw command output into what the model should read: escape codes removed,
+// progress redraws (\r) collapsed to their final state, and a note when the command
+// stopped at a question it could never get an answer to.
+func annotate(s string) string {
+	s = ansi.ReplaceAllString(s, "")
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		l = strings.TrimRight(l, "\r")
+		if j := strings.LastIndex(l, "\r"); j >= 0 {
+			l = l[j+1:]
+		}
+		lines[i] = l
+	}
+	s = strings.TrimRight(strings.Join(lines, "\n"), "\n ")
+	if s == "" {
+		return "(no output)"
+	}
+	if askedQuestion.MatchString(s[strings.LastIndex(s, "\n")+1:]) {
+		s += "\n[the command stopped at a question and got no answer: commands get no input. " +
+			"Give the answer as arguments or flags (a name, --yes, a default), then run it again.]"
+	}
+	return s
 }

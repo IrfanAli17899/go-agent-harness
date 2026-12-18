@@ -119,3 +119,24 @@ func TestReadFileRefusesSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestAnnotateCleansOutputAndSpotsQuestions(t *testing.T) {
+	for in, want := range map[string]string{
+		"\x1b[2K\x1b[1G\x1b[36m?\x1b[39m \x1b[1mWhat is your project named?\x1b[22m \x1b[90m›\x1b[39m my-app": "? What is your project named? › my-app\n[the command stopped at a question",
+		"Continue? [y/N] ": "Continue? [y/N]\n[the command stopped at a question",
+		"installing 10%\rinstalling 55%\rinstalling 100%\ndone\n": "installing 100%\ndone",
+		"\x1b]0;title\x07ok\n": "ok",
+		"":                     "(no output)",
+		"\n\n":                 "(no output)",
+		"?   \tdemo\t[no test files]\nok  \tdemo/calc\t0.2s\n": "?   \tdemo\t[no test files]\nok  \tdemo/calc\t0.2s",
+		"see https://x.dev/docs?page=2 for more\nexit 0":       "see https://x.dev/docs?page=2 for more\nexit 0",
+	} {
+		got := annotate(in)
+		if !strings.HasPrefix(got, want) {
+			t.Errorf("annotate(%q)\n got %q\nwant prefix %q", in, got, want)
+		}
+		if !strings.Contains(want, "[the command stopped") && strings.Contains(got, "[the command stopped") {
+			t.Errorf("annotate(%q): unexpected question note", in)
+		}
+	}
+}

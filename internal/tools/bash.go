@@ -26,7 +26,7 @@ const (
 // stays in the harness process: a command, or a prompt injection that wrote it, cannot
 // read what it never received.
 var safeEnv = []string{
-	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
+	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
 	"GOPATH", "GOROOT", "GOCACHE", "GOMODCACHE", "GOPROXY",
 }
 
@@ -52,8 +52,12 @@ func (t Bash) Spec() llm.Tool {
 	props := `"command":{"type":"string","description":"The bash command to run."},` +
 		`"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Seconds before the command is stopped. Default 30."}`
 	if t.Jobs != nil {
-		desc += " For servers, watchers and anything else that keeps running, set background to true: it " +
-			"returns an id at once; read the output with bash_output and stop it with bash_kill."
+		desc += " Decide for each command whether it finishes on its own. If it keeps running until " +
+			"something stops it (it serves, listens, watches, or waits for events), set background to true: " +
+			"it returns an id at once; read its output with bash_output and stop it with bash_kill. In the " +
+			"foreground such a command blocks you until the timeout. Commands that finish run in the " +
+			"foreground; give slow ones a larger timeout_seconds. A foreground command still running at its " +
+			"timeout is moved to the background, not stopped."
 		props += `,"background":{"type":"boolean","description":"Start the command and return at once, leaving it running."}`
 	}
 	return llm.Tool{
@@ -142,42 +146,42 @@ func (t Bash) Run(ctx context.Context, input json.RawMessage) (string, error) {
 	} else if timeout == 0 {
 		timeout = defaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var out capped
-	cmd := exec.CommandContext(ctx, "bash", "-c", in.Command)
-	cmd.Dir = t.Dir
-	cmd.Env = filteredEnv()
-	cmd.Stdout, cmd.Stderr = &out, &out // stdin stays nil: the command reads end-of-file
-	killGroupOnCancel(cmd)
-	cmd.WaitDelay = 2 * time.Second // stop waiting for pipes a leftover child still holds
-
-	err := cmd.Start()
-	if err == nil {
-		untrack := t.Jobs.track(cmd)
-		err = cmd.Wait()
-		untrack()
+	jb, err := launch(t.Dir, in.Command)
+	if err != nil {
+		return "", err
 	}
-	result := out.String()
-	if result == "" {
-		result = "(no output)"
+	defer t.Jobs.track(jb)()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-jb.done:
+	case <-ctx.Done():
+		stop(jb)
+		return "", ctx.Err()
+	case <-timer.C:
+		if report, ok := t.Jobs.promote(jb, timeout); ok {
+			return report, nil
+		}
+		stop(jb)
+		return "", fmt.Errorf("timed out after %s and was stopped; give slow commands a larger timeout_seconds, "+
+			"and start commands that keep running with background: true\n%s", timeout, fullOutput(jb))
 	}
 
+	result := fullOutput(jb)
 	var exit *exec.ExitError
 	switch {
-	case ctx.Err() == context.DeadlineExceeded:
-		return "", fmt.Errorf("timed out after %s and was stopped; raise timeout_seconds, or run servers and watchers with background: true\n%s", timeout, result)
-	case errors.As(err, &exit):
+	case errors.As(jb.exitErr, &exit):
 		return "", fmt.Errorf("exit code %d\n%s", exit.ExitCode(), result)
-	case err != nil:
-		return "", err
+	case jb.exitErr != nil:
+		return "", jb.exitErr
 	}
 	return "exit code 0\n" + result, nil
 }
 
+// filteredEnv also asks programs for plain output: no colors, no cursor tricks. The model
+// reads the output as text, and escape codes only cost tokens and confuse it.
 func filteredEnv() []string {
-	var env []string
+	env := []string{"TERM=dumb", "NO_COLOR=1"}
 	for _, k := range safeEnv {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)

@@ -17,9 +17,3 @@ func setGroup(cmd *exec.Cmd) {
 func killGroup(cmd *exec.Cmd) error {
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
-
-// killGroupOnCancel makes a timeout stop the whole group.
-func killGroupOnCancel(cmd *exec.Cmd) {
-	setGroup(cmd)
-	cmd.Cancel = func() error { return killGroup(cmd) }
-}

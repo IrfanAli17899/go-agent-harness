@@ -30,7 +30,7 @@ var jobStartWait = 2 * time.Second
 type Jobs struct {
 	mu   sync.Mutex
 	bg   map[string]*job
-	fg   map[*exec.Cmd]bool
+	fg   map[*job]bool
 	next int
 }
 
@@ -46,58 +46,77 @@ type job struct {
 }
 
 func NewJobs() *Jobs {
-	return &Jobs{bg: map[string]*job{}, fg: map[*exec.Cmd]bool{}}
+	return &Jobs{bg: map[string]*job{}, fg: map[*job]bool{}}
 }
 
-// track registers a started foreground command until the returned func is called.
-// A nil Jobs tracks nothing.
-func (j *Jobs) track(cmd *exec.Cmd) (untrack func()) {
-	if j == nil {
-		return func() {}
-	}
-	j.mu.Lock()
-	j.fg[cmd] = true
-	j.mu.Unlock()
-	return func() {
-		j.mu.Lock()
-		delete(j.fg, cmd)
-		j.mu.Unlock()
-	}
-}
-
-func (j *Jobs) start(dir, command string) (string, error) {
-	j.mu.Lock()
-	running := 0
-	for _, jb := range j.bg {
-		if !jb.exited() {
-			running++
-		}
-	}
-	if running >= maxJobs {
-		j.mu.Unlock()
-		return "", fmt.Errorf("%d background processes are already running; stop one with bash_kill first", maxJobs)
-	}
-
+// launch starts command in its own process group, with plain-output env and no input.
+// done closes when it exits.
+func launch(dir, command string) (*job, error) {
 	out := &logBuf{}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = dir
 	cmd.Env = filteredEnv()
-	cmd.Stdout, cmd.Stderr = out, out
+	cmd.Stdout, cmd.Stderr = out, out // stdin stays nil: the command reads end-of-file
 	setGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = 2 * time.Second // stop waiting for pipes a leftover child still holds
 	if err := cmd.Start(); err != nil {
-		j.mu.Unlock()
-		return "", err
+		return nil, err
 	}
-	j.next++
-	jb := &job{id: fmt.Sprintf("bg%d", j.next), command: command, cmd: cmd, out: out, started: time.Now(), done: make(chan struct{})}
-	j.bg[jb.id] = jb
-	j.mu.Unlock()
-
+	jb := &job{command: command, cmd: cmd, out: out, started: time.Now(), done: make(chan struct{})}
 	go func() {
 		jb.exitErr = cmd.Wait()
 		close(jb.done)
 	}()
+	return jb, nil
+}
+
+// track registers a running foreground job, so Close can stop it, until the returned
+// func is called. A nil Jobs tracks nothing.
+func (j *Jobs) track(jb *job) (untrack func()) {
+	if j == nil {
+		return func() {}
+	}
+	j.mu.Lock()
+	j.fg[jb] = true
+	j.mu.Unlock()
+	return func() {
+		j.mu.Lock()
+		delete(j.fg, jb)
+		j.mu.Unlock()
+	}
+}
+
+// adopt makes a running job a background job with an id, if there is room.
+func (j *Jobs) adopt(jb *job) bool {
+	if j == nil {
+		return false
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	running := 0
+	for _, b := range j.bg {
+		if !b.exited() {
+			running++
+		}
+	}
+	if running >= maxJobs {
+		return false
+	}
+	j.next++
+	jb.id = fmt.Sprintf("bg%d", j.next)
+	j.bg[jb.id] = jb
+	return true
+}
+
+func (j *Jobs) start(dir, command string) (string, error) {
+	jb, err := launch(dir, command)
+	if err != nil {
+		return "", err
+	}
+	if !j.adopt(jb) {
+		stop(jb)
+		return "", fmt.Errorf("%d background processes are already running; stop one with bash_kill first", maxJobs)
+	}
 	select {
 	case <-jb.done:
 	case <-time.After(jobStartWait):
@@ -108,9 +127,68 @@ func (j *Jobs) start(dir, command string) (string, error) {
 		return "", err
 	}
 	if jb.exited() {
-		return "", errors.New(report)
+		if jb.exitErr != nil {
+			return "", errors.New(report)
+		}
+		return report + fmt.Sprintf("\n[it finished within %s, so it did not need background; run commands like this without it]", jobStartWait), nil
 	}
-	return report + fmt.Sprintf("\n[read more with bash_output {\"id\":%q}; stop with bash_kill]", jb.id), nil
+	return report + readMore(jb.id), nil
+}
+
+// promote turns a foreground job still running at its timeout into a background job,
+// so a slow install keeps going and a server keeps serving. It reports false when the
+// background is full.
+func (j *Jobs) promote(jb *job, after time.Duration) (string, bool) {
+	if !j.adopt(jb) {
+		return "", false
+	}
+	report, _ := j.output(jb.id)
+	return fmt.Sprintf("still running after %s, so it was moved to the background and keeps running. "+
+		"It may just be slow (installs and builds often take minutes, often without printing anything), or it "+
+		"may be meant to run until stopped. To wait for it to finish, call bash_output with wait_seconds. "+
+		"Stop it with bash_kill only if its output shows it is stuck or it is no longer needed.\n%s%s",
+		after, report, readMore(jb.id)), true
+}
+
+func readMore(id string) string {
+	return fmt.Sprintf("\n[check it with bash_output {\"id\":%q}, adding \"wait_seconds\" to wait for it to finish; stop it with bash_kill]", id)
+}
+
+// stop kills a job's process group and waits for it to exit.
+func stop(jb *job) {
+	killGroup(jb.cmd)
+	<-jb.done
+}
+
+// fullOutput is everything a finished foreground job wrote, capped for the model.
+func fullOutput(jb *job) string {
+	text, _, missed := jb.out.since(0)
+	var c capped
+	c.Write([]byte(text))
+	s := annotate(c.String())
+	if missed > 0 {
+		s = fmt.Sprintf("[%d bytes of earlier output were dropped]\n", missed) + s
+	}
+	return s
+}
+
+// wait blocks until the job exits, d passes, or ctx ends, whichever comes first.
+func (j *Jobs) wait(ctx context.Context, id string, d time.Duration) error {
+	j.mu.Lock()
+	jb, err := j.find(id)
+	j.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-jb.done:
+	case <-t.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
 }
 
 // output returns the job's status and the output it wrote since the last call.
@@ -134,7 +212,7 @@ func (j *Jobs) output(id string) (string, error) {
 	} else {
 		var c capped
 		c.Write([]byte(text))
-		b.WriteString("\n" + c.String())
+		b.WriteString("\n" + annotate(c.String()))
 	}
 	return b.String(), nil
 }
@@ -170,8 +248,8 @@ func (j *Jobs) Close() {
 			waits = append(waits, jb.done)
 		}
 	}
-	for cmd := range j.fg {
-		killGroup(cmd)
+	for jb := range j.fg {
+		killGroup(jb.cmd)
 	}
 	j.mu.Unlock()
 
@@ -281,20 +359,38 @@ func jobSchema(desc string) json.RawMessage {
 		fmt.Sprintf("%q", desc) + `}},"required":["id"],"additionalProperties":false}`)
 }
 
+type outputInput struct {
+	ID          string `json:"id"`
+	WaitSeconds int    `json:"wait_seconds,omitempty"`
+}
+
 func (BashOutput) Spec() llm.Tool {
 	return llm.Tool{
-		Name:        "bash_output",
-		Description: "Show whether a background bash process is still running, and the output it wrote since the last check.",
-		InputSchema: jobSchema("The id bash returned, such as bg1."),
+		Name: "bash_output",
+		Description: "Show whether a background bash process is still running, and the output it wrote since the " +
+			"last check. Set wait_seconds to first wait up to that long for it to finish: use it for slow commands " +
+			"such as installs and builds instead of checking repeatedly.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{` +
+			`"id":{"type":"string","description":"The id bash returned, such as bg1."},` +
+			`"wait_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Wait up to this long for the process to exit before reporting."}},` +
+			`"required":["id"],"additionalProperties":false}`),
 	}
 }
 
 func (BashOutput) NeedsApproval() bool { return false }
 
-func (t BashOutput) Run(_ context.Context, input json.RawMessage) (string, error) {
-	var in jobInput
+func (t BashOutput) Run(ctx context.Context, input json.RawMessage) (string, error) {
+	var in outputInput
 	if err := decode(input, &in); err != nil {
 		return "", err
+	}
+	if in.WaitSeconds < 0 || time.Duration(in.WaitSeconds)*time.Second > maxTimeout {
+		return "", fmt.Errorf("wait_seconds must be between 1 and %d", int(maxTimeout.Seconds()))
+	}
+	if in.WaitSeconds > 0 {
+		if err := t.Jobs.wait(ctx, in.ID, time.Duration(in.WaitSeconds)*time.Second); err != nil {
+			return "", err
+		}
 	}
 	return t.Jobs.output(in.ID)
 }
