@@ -26,8 +26,12 @@ func main() {
 	dir := flag.String("dir", ".", "project root: tools cannot reach files outside it")
 	think := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
 	ctxLimit := flag.Int("ctx", 2000, "token budget for history before compaction (client-side)")
+	mcpPath := flag.String("mcp", "", "MCP servers config (default: .mcp.json in -dir, if present)")
 	flag.Parse()
 
+	scanner := bufio.NewScanner(os.Stdin)
+	u := newUI(scanner)
+	u.working("starting") // MCP servers may take a while: npx can download on first use
 	a, err := agent.New(agent.Options{
 		Provider: *providerName,
 		Model:    *model,
@@ -35,17 +39,24 @@ func main() {
 		Think:    *think,
 		CtxLimit: *ctxLimit,
 		Dir:      *dir,
+		MCP:      *mcpPath,
 	})
+	u.stopSpin()
 	if err != nil {
 		fail(err.Error())
 	}
 	defer a.Close()
 	s := a.Session
 	fmt.Fprintf(os.Stderr, "[agent] %s  tools: %s  root: %s\n", a.Model(), strings.Join(a.ToolNames(), ", "), a.Root())
+	for _, st := range a.MCP() {
+		if st.Err != nil {
+			fmt.Fprintf(os.Stderr, "\033[33m[mcp] %s: %v\033[0m\n", st.Name, st.Err)
+		} else {
+			fmt.Fprintf(os.Stderr, "[mcp] %s: %d tools\n", st.Name, len(st.Tools))
+		}
+	}
 
 	ctx := context.Background()
-	scanner := bufio.NewScanner(os.Stdin)
-	u := newUI(scanner)
 
 	// Ctrl-C ends the program, so stop what the tools started first: their processes run in
 	// their own process groups and would not get the terminal's signal.

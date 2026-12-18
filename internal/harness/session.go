@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
 )
@@ -42,6 +43,7 @@ type Config struct {
 	Think    bool
 	CtxLimit int // client-side token budget for history, not the model's real window
 	Tools    []Tool
+	Now      func() time.Time // for the date line; nil means time.Now
 }
 
 // Stats are the running counters shown after each turn.
@@ -279,7 +281,13 @@ func (s *Session) probeTokens(ctx context.Context, req llm.Request) (int, error)
 
 // request builds the body for history + one new user message, without sending it.
 func (s *Session) request(text string) llm.Request {
-	sp := s.cfg.System
+	// Models only know their training year, so without this "latest X" searches the past.
+	// Date only, no time: the line changes once a day, so the prompt cache survives.
+	now := time.Now
+	if s.cfg.Now != nil {
+		now = s.cfg.Now
+	}
+	sp := strings.TrimSpace(s.cfg.System + "\n\nCurrent date: " + now().Format("2006-01-02 (Monday)"))
 	if s.summary != "" {
 		sp += "\n\nSummary of the earlier conversation:\n" + s.summary
 	}

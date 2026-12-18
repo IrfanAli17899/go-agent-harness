@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
 )
@@ -305,5 +306,18 @@ func TestResetClearsConversationButKeepsConfig(t *testing.T) {
 	s.Reset()
 	if len(s.history) != 0 || s.summary != "" || s.Stats() != (Stats{}) || s.Config().Model != "m" {
 		t.Errorf("after reset: history=%d summary=%q stats=%+v cfg=%+v", len(s.history), s.summary, s.Stats(), s.Config())
+	}
+}
+
+func TestRequestTellsTheDate(t *testing.T) {
+	day := func() time.Time { return time.Date(2026, 12, 18, 23, 59, 0, 0, time.UTC) }
+	for system, want := range map[string]string{
+		"":         "Current date: 2026-12-18 (Friday)",
+		"be terse": "be terse\n\nCurrent date: 2026-12-18 (Friday)",
+	} {
+		s := newTestSession(&fakeProvider{}, Config{System: system, Now: day})
+		if got := s.request("hi").System; got != want {
+			t.Errorf("system %q: got %q, want %q", system, got, want)
+		}
 	}
 }

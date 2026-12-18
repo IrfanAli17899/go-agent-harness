@@ -10,6 +10,7 @@ import (
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/harness"
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
+	"github.com/IrfanAli17899/go-agent-harness/internal/mcp"
 	"github.com/IrfanAli17899/go-agent-harness/internal/provider"
 	"github.com/IrfanAli17899/go-agent-harness/internal/tools"
 )
@@ -22,6 +23,7 @@ type Options struct {
 	CtxLimit int
 	Dir      string              // project root; tools cannot reach files outside it
 	Getenv   func(string) string // where providers read keys; nil means os.Getenv
+	MCP      string              // MCP config file; empty means .mcp.json in Dir (optional)
 }
 
 // Agent is a Session plus what it was built from: the provider's registry name, which
@@ -31,6 +33,8 @@ type Agent struct {
 	provider string
 	root     *os.Root
 	jobs     *tools.Jobs
+	mcp      []*mcp.Client
+	mcpState []mcp.Status
 	getenv   func(string) string
 }
 
@@ -54,19 +58,38 @@ func New(o Options) (*Agent, error) {
 		return nil, fmt.Errorf("project root: %w", err)
 	}
 
-	jobs := tools.NewJobs()
-	s, err := harness.NewSession(p, harness.Config{
-		Model:    model,
-		System:   o.System,
-		Think:    o.Think,
-		CtxLimit: o.CtxLimit,
-		Tools:    defaultTools(root, jobs),
-	})
+	if o.MCP == "" {
+		o.MCP = filepath.Join(dir, ".mcp.json") // optional: no file means no MCP servers
+	} else if _, err := os.Stat(o.MCP); err != nil {
+		root.Close()
+		return nil, fmt.Errorf("mcp config: %w", err) // asked for by name, so it must exist
+	}
+	mcfg, err := mcp.LoadConfig(o.MCP)
 	if err != nil {
 		root.Close()
 		return nil, err
 	}
-	return &Agent{Session: s, provider: o.Provider, root: root, jobs: jobs, getenv: o.Getenv}, nil
+
+	jobs := tools.NewJobs()
+	all := defaultTools(root, jobs)
+	clients, mtools, states := mcp.Start(mcfg, mcp.Options{Dir: dir, Getenv: o.Getenv})
+	for _, t := range mtools {
+		all = append(all, t)
+	}
+	a := &Agent{provider: o.Provider, root: root, jobs: jobs, mcp: clients, mcpState: states, getenv: o.Getenv}
+
+	a.Session, err = harness.NewSession(p, harness.Config{
+		Model:    model,
+		System:   o.System,
+		Think:    o.Think,
+		CtxLimit: o.CtxLimit,
+		Tools:    all,
+	})
+	if err != nil {
+		a.Close()
+		return nil, err
+	}
+	return a, nil
 }
 
 func defaultTools(root *os.Root, jobs *tools.Jobs) []harness.Tool {
@@ -86,8 +109,14 @@ func defaultTools(root *os.Root, jobs *tools.Jobs) []harness.Tool {
 // Entry points must call it, also on Ctrl-C, or background servers outlive the agent.
 func (a *Agent) Close() error {
 	a.jobs.Close()
+	for _, c := range a.mcp {
+		c.Close()
+	}
 	return a.root.Close()
 }
+
+// MCP reports each configured MCP server: its tools, or why it was skipped.
+func (a *Agent) MCP() []mcp.Status { return a.mcpState }
 
 // Model returns the current "provider:model".
 func (a *Agent) Model() string { return a.provider + ":" + a.Session.Config().Model }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
+	"github.com/IrfanAli17899/go-agent-harness/internal/proc"
 )
 
 const (
@@ -55,9 +56,9 @@ func launch(dir, command string) (*job, error) {
 	out := &logBuf{}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = dir
-	cmd.Env = filteredEnv()
+	cmd.Env = proc.Env()
 	cmd.Stdout, cmd.Stderr = out, out // stdin stays nil: the command reads end-of-file
-	setGroup(cmd)
+	proc.SetGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second // stop waiting for pipes a leftover child still holds
 	if err := cmd.Start(); err != nil {
 		return nil, err
@@ -156,7 +157,7 @@ func readMore(id string) string {
 
 // stop kills a job's process group and waits for it to exit.
 func stop(jb *job) {
-	killGroup(jb.cmd)
+	proc.KillGroup(jb.cmd)
 	<-jb.done
 }
 
@@ -222,7 +223,7 @@ func (j *Jobs) kill(id string) (string, error) {
 	jb, err := j.find(id)
 	if err == nil && !jb.exited() {
 		jb.stopped = true
-		killGroup(jb.cmd)
+		proc.KillGroup(jb.cmd)
 	}
 	j.mu.Unlock()
 	if err != nil {
@@ -244,12 +245,12 @@ func (j *Jobs) Close() {
 	for _, jb := range j.bg {
 		if !jb.exited() {
 			jb.stopped = true
-			killGroup(jb.cmd)
+			proc.KillGroup(jb.cmd)
 			waits = append(waits, jb.done)
 		}
 	}
 	for jb := range j.fg {
-		killGroup(jb.cmd)
+		proc.KillGroup(jb.cmd)
 	}
 	j.mu.Unlock()
 

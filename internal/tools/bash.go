@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -21,14 +20,6 @@ const (
 	outputHead     = maxOutput / 2 // bash keeps the start and the end of long output:
 	outputTail     = maxOutput / 2 // test failures and errors are usually at the end
 )
-
-// safeEnv is the only environment a command gets. Everything else, API keys included,
-// stays in the harness process: a command, or a prompt injection that wrote it, cannot
-// read what it never received.
-var safeEnv = []string{
-	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
-	"GOPATH", "GOROOT", "GOCACHE", "GOMODCACHE", "GOPROXY",
-}
 
 // Bash runs a shell command in Dir. It can do anything the user can, so every call needs
 // approval. It is not a sandbox: Root confines the file tools, not this one.
@@ -176,18 +167,6 @@ func (t Bash) Run(ctx context.Context, input json.RawMessage) (string, error) {
 		return "", jb.exitErr
 	}
 	return "exit code 0\n" + result, nil
-}
-
-// filteredEnv also asks programs for plain output: no colors, no cursor tricks. The model
-// reads the output as text, and escape codes only cost tokens and confuse it.
-func filteredEnv() []string {
-	env := []string{"TERM=dumb", "NO_COLOR=1"}
-	for _, k := range safeEnv {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
-	}
-	return env
 }
 
 // capped keeps the first outputHead and the last outputTail bytes written to it, so a
