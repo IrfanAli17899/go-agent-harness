@@ -45,6 +45,21 @@ func TestNewBaseURL(t *testing.T) {
 	}
 }
 
+func TestFromEnv(t *testing.T) {
+	vars := map[string]string{"ANTHROPIC_API_KEY": " k ", "ANTHROPIC_BASE_URL": "http://localhost:1234/"}
+	p, err := FromEnv(func(k string) string { return vars[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := p.(*Client); c.key != "k" || c.base != "http://localhost:1234" {
+		t.Errorf("key=%q base=%q", c.key, c.base)
+	}
+
+	if _, err := FromEnv(func(string) string { return "" }); err == nil {
+		t.Error("want an error when ANTHROPIC_API_KEY is missing")
+	}
+}
+
 func userReq(text string) llm.Request {
 	return llm.Request{Model: "m", Messages: []llm.Message{llm.TextMessage(llm.RoleUser, text)}}
 }

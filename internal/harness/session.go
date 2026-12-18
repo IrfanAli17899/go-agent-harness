@@ -25,11 +25,13 @@ const (
 
 var (
 	ErrInvalidCtxLimit  = errors.New("context limit must be greater than 0")
+	ErrEmptyModel       = errors.New("model name is empty")
 	ErrNothingToCompact = errors.New("nothing to compact")
 	ErrEmptySummary     = errors.New("empty summary, history kept")
 )
 
-// Config is what the user chose at startup. It does not change during a session.
+// Config is what the user chose at startup. Only Model changes mid-session, through
+// SetModel or SetProvider.
 type Config struct {
 	Model    string
 	System   string
@@ -179,6 +181,30 @@ func (s *Session) Count(ctx context.Context, text string) (CountResult, error) {
 		return CountResult{}, err
 	}
 	return CountResult{Tokens: n, Method: method}, nil
+}
+
+// SetModel switches to another model on the same provider. History, summary and stats
+// carry over; the next request goes to the new model.
+func (s *Session) SetModel(model string) error {
+	if model == "" {
+		return ErrEmptyModel
+	}
+	s.cfg.Model = model
+	return nil
+}
+
+// SetProvider switches to another provider and model mid-conversation. History is stored as
+// provider-neutral llm types, so it carries over as is; what was learned about the old
+// provider (whether it can count tokens) is forgotten. Token counts and the context meter
+// are only exact again after the first turn on the new provider, since tokenizers differ.
+func (s *Session) SetProvider(p llm.Provider, model string) error {
+	if model == "" {
+		return ErrEmptyModel
+	}
+	s.provider = p
+	s.cfg.Model = model
+	s.countMissing = false
+	return nil
 }
 
 // Reset forgets the conversation and the counters. Config stays.

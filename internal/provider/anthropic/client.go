@@ -15,6 +15,7 @@ import (
 
 const (
 	DefaultBaseURL = "https://api.anthropic.com"
+	DefaultModel   = "claude-haiku-5-5"
 	apiVersion     = "2026-10-21"
 )
 
@@ -33,6 +34,15 @@ func New(base, key string) *Client {
 		base = DefaultBaseURL
 	}
 	return &Client{base: base, key: key, http: http.DefaultClient}
+}
+
+// FromEnv builds a client from ANTHROPIC_API_KEY and, if set, ANTHROPIC_BASE_URL.
+func FromEnv(getenv func(string) string) (llm.Provider, error) {
+	key := strings.TrimSpace(getenv("ANTHROPIC_API_KEY"))
+	if key == "" {
+		return nil, errors.New("ANTHROPIC_API_KEY is not set (export it in your shell)")
+	}
+	return New(getenv("ANTHROPIC_BASE_URL"), key), nil
 }
 
 // Complete sends a non-streaming request.

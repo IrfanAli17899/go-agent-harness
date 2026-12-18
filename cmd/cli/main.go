@@ -10,24 +10,24 @@ import (
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/harness"
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
-	"github.com/IrfanAli17899/go-agent-harness/internal/provider/anthropic"
+	"github.com/IrfanAli17899/go-agent-harness/internal/provider"
 )
 
 // main is the terminal UI: it reads input, calls the Session, and prints what comes back.
 func main() {
-	model := flag.String("model", "claude-haiku-5-5", "<model-name>")
+	providerName := flag.String("provider", provider.Default, "model provider: "+strings.Join(provider.Names(), ", "))
+	model := flag.String("model", "", "model name (default: the provider's default)")
 	system := flag.String("system", "", "<system-prompt>")
 	think := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
 	ctxLimit := flag.Int("ctx", 2000, "token budget for history before compaction (client-side)")
 	flag.Parse()
 
-	key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
-	if key == "" {
-		fail("ANTHROPIC_API_KEY is not set (export it in your shell)")
+	p, m, err := resolve(*providerName, *model)
+	if err != nil {
+		fail(err.Error())
 	}
-
-	s, err := harness.NewSession(anthropic.New(os.Getenv("ANTHROPIC_BASE_URL"), key), harness.Config{
-		Model:    *model,
+	s, err := harness.NewSession(p, harness.Config{
+		Model:    m,
 		System:   *system,
 		Think:    *think,
 		CtxLimit: *ctxLimit,
@@ -35,6 +35,7 @@ func main() {
 	if err != nil {
 		fail("invalid config: " + err.Error())
 	}
+	current := *providerName
 
 	ctx := context.Background()
 	scanner := bufio.NewScanner(os.Stdin)
@@ -64,6 +65,8 @@ func main() {
 			} else {
 				printCompacted(c)
 			}
+		case "/model":
+			current = runModel(s, current, strings.TrimSpace(arg))
 		case "/reset":
 			s.Reset()
 			fmt.Fprintln(os.Stderr, "[reset] history and totals cleared")
@@ -75,6 +78,51 @@ func main() {
 	if err := scanner.Err(); err != nil {
 		fail("Scanning err: " + err.Error())
 	}
+}
+
+// resolve builds the named provider and fills in its default model when model is empty.
+func resolve(name, model string) (llm.Provider, string, error) {
+	p, err := provider.New(name, os.Getenv)
+	if err != nil {
+		return nil, "", err
+	}
+	if model == "" {
+		model, err = provider.DefaultModel(name)
+	}
+	return p, model, err
+}
+
+// runModel handles "/model", "/model <model>", "/model <provider>" and "/model <provider>:<model>".
+// It returns the provider name in use afterwards.
+func runModel(s *harness.Session, current, ref string) string {
+	if ref == "" {
+		fmt.Fprintf(os.Stderr, "[model] %s:%s\n", current, s.Config().Model)
+		return current
+	}
+
+	name, model := provider.ParseRef(ref)
+	if name == "" || name == current {
+		if model == "" {
+			fmt.Fprintf(os.Stderr, "[model] already on %s:%s\n", current, s.Config().Model)
+			return current
+		}
+		if err := s.SetModel(model); err != nil {
+			fmt.Fprintln(os.Stderr, "[model] error:", err)
+			return current
+		}
+	} else {
+		p, m, err := resolve(name, model)
+		if err == nil {
+			err = s.SetProvider(p, m)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[model] error:", err)
+			return current
+		}
+		current = name
+	}
+	fmt.Fprintf(os.Stderr, "[model] now %s:%s\n", current, s.Config().Model)
+	return current
 }
 
 func runChat(ctx context.Context, s *harness.Session, line string) {

@@ -235,6 +235,57 @@ func TestCountUsesProviderWhenSupported(t *testing.T) {
 	}
 }
 
+func TestSetModelKeepsHistoryAndUsesNewModel(t *testing.T) {
+	f := &fakeProvider{reply: "ok"}
+	s := newTestSession(f, Config{Model: "small"})
+	chatN(t, s, 1)
+
+	if err := s.SetModel("big"); err != nil {
+		t.Fatal(err)
+	}
+	chatN(t, s, 1)
+
+	last := f.requests[len(f.requests)-1]
+	if last.Model != "big" || len(last.Messages) != 3 {
+		t.Errorf("model=%q messages=%d, want big with the first turn carried over", last.Model, len(last.Messages))
+	}
+	if err := s.SetModel(""); !errors.Is(err, ErrEmptyModel) {
+		t.Errorf("err = %v, want ErrEmptyModel", err)
+	}
+}
+
+func TestSetProviderMidChatCarriesHistoryAndSummary(t *testing.T) {
+	a := &fakeProvider{reply: "from a", summary: "dog is Bolt"}
+	b := &fakeProvider{reply: "from b", countTokens: 42}
+	s := newTestSession(a, Config{Model: "a-model"})
+	chatN(t, s, 3)
+	if _, err := s.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Count(ctx, "x"); err != nil { // a cannot count: the session remembers that
+		t.Fatal(err)
+	}
+
+	if err := s.SetProvider(b, "b-model"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Chat(ctx, "still there?", noop); err != nil {
+		t.Fatal(err)
+	}
+
+	req := b.requests[0]
+	if req.Model != "b-model" || len(req.Messages) != keepMessages+1 || !strings.Contains(req.System, "dog is Bolt") {
+		t.Errorf("b got model=%q messages=%d system=%q, want history and summary carried over",
+			req.Model, len(req.Messages), req.System)
+	}
+	if req.Messages[1].Text() != "from a" {
+		t.Errorf("a's reply should be in b's history, got %q", req.Messages[1].Text())
+	}
+	if c, err := s.Count(ctx, "x"); err != nil || c.Method != "count_tokens" || b.countCalls != 1 {
+		t.Errorf("count = %+v err = %v; the new provider's counting ability must be re-checked", c, err)
+	}
+}
+
 func TestResetClearsConversationButKeepsConfig(t *testing.T) {
 	s := newTestSession(&fakeProvider{reply: "ok", inTokens: 5}, Config{Model: "m"})
 	chatN(t, s, 1)
