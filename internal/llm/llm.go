@@ -5,6 +5,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -34,12 +35,29 @@ const (
 
 type BlockType string
 
-// BlockText is the only block type for now; tool use adds tool_use and tool_result.
-const BlockText BlockType = "text"
+const (
+	BlockText       BlockType = "text"
+	BlockThinking   BlockType = "thinking"    // Text holds the reasoning (may be empty); Signature is opaque
+	BlockToolUse    BlockType = "tool_use"    // the model asks to run a tool
+	BlockToolResult BlockType = "tool_result" // our answer to a tool_use, matched by ToolUseID
+)
 
+// Block is one piece of message content. Only the fields for its Type are set.
 type Block struct {
 	Type BlockType
-	Text string
+	Text string // text, thinking, or tool_result content
+
+	// Thinking: provider data that must be sent back unchanged in later requests.
+	Signature string
+
+	// tool_use
+	ID    string
+	Name  string
+	Input json.RawMessage // raw JSON args; each tool decodes its own
+
+	// tool_result
+	ToolUseID string
+	IsError   bool
 }
 
 type Message struct {
@@ -55,10 +73,18 @@ func TextMessage(role Role, text string) Message {
 // Text joins the message's text blocks.
 func (m Message) Text() string { return joinText(m.Content) }
 
+// Tool describes a tool the model may call. InputSchema is a JSON Schema object.
+type Tool struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage
+}
+
 type Request struct {
 	Model     string
 	System    string
 	Messages  []Message
+	Tools     []Tool
 	MaxTokens int
 	Thinking  bool // ask the model to show its reasoning, where the provider supports it
 }
@@ -70,6 +96,7 @@ type StopReason string
 const (
 	StopEndTurn   StopReason = "end_turn"
 	StopMaxTokens StopReason = "max_tokens"
+	StopToolUse   StopReason = "tool_use" // run the requested tools, send results, call again
 )
 
 type Usage struct {
@@ -85,6 +112,17 @@ type Response struct {
 
 // Text joins the response's text blocks.
 func (r *Response) Text() string { return joinText(r.Content) }
+
+// ToolUses returns the tool calls the model asked for, in order.
+func (r *Response) ToolUses() []Block {
+	var out []Block
+	for _, b := range r.Content {
+		if b.Type == BlockToolUse {
+			out = append(out, b)
+		}
+	}
+	return out
+}
 
 // Kind tags a streamed chunk so the caller can render thinking and text differently.
 type Kind int

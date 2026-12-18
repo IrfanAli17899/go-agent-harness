@@ -66,8 +66,8 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 	}
 	defer res.Body.Close()
 
-	var text strings.Builder
 	var w response
+	var bufs []*strings.Builder // streamed text per content block, same index as w.Content
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
@@ -85,19 +85,34 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 		switch ev.Type {
 		case "message_start":
 			w.Usage.InputTokens = ev.Message.Usage.InputTokens
+		case "content_block_start":
+			if ev.Index != len(w.Content) {
+				return nil, fmt.Errorf("content block %d started out of order", ev.Index)
+			}
+			w.Content = append(w.Content, ev.ContentBlock)
+			bufs = append(bufs, &strings.Builder{})
 		case "content_block_delta":
+			if ev.Index >= len(w.Content) {
+				return nil, fmt.Errorf("delta for unknown content block %d", ev.Index)
+			}
+			buf := bufs[ev.Index]
 			switch ev.Delta.Type {
 			case "text_delta":
 				if ev.Delta.Text == "" {
 					continue
 				}
 				onDelta(llm.KindText, ev.Delta.Text)
-				text.WriteString(ev.Delta.Text)
+				buf.WriteString(ev.Delta.Text)
 			case "thinking_delta":
 				if ev.Delta.Thinking == "" {
 					continue
 				}
 				onDelta(llm.KindThinking, ev.Delta.Thinking)
+				buf.WriteString(ev.Delta.Thinking)
+			case "signature_delta":
+				w.Content[ev.Index].Signature += ev.Delta.Signature
+			case "input_json_delta":
+				buf.WriteString(ev.Delta.PartialJSON)
 			}
 		case "message_delta":
 			w.StopReason = ev.Delta.StopReason
@@ -112,8 +127,34 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 	if w.StopReason == "" {
 		return nil, errors.New("stream ended early: no stop_reason")
 	}
-	w.Content = []block{{Type: "text", Text: text.String()}}
+	w.Content = finishBlocks(w.Content, bufs)
 	return fromWire(w), nil
+}
+
+// finishBlocks moves each block's streamed text into place. A tool_use whose input is not
+// valid JSON was cut off by max_tokens; it is dropped, because a tool_use without a
+// matching tool_result makes the next request fail.
+func finishBlocks(blocks []block, bufs []*strings.Builder) []block {
+	out := blocks[:0]
+	for i, b := range blocks {
+		s := bufs[i].String()
+		switch b.Type {
+		case "text":
+			b.Text = s
+		case "thinking":
+			b.Thinking = &s
+		case "tool_use":
+			if s == "" {
+				s = "{}"
+			}
+			if !json.Valid([]byte(s)) {
+				continue
+			}
+			b.Input = json.RawMessage(s)
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 // CountTokens returns llm.ErrUnsupported when the server lacks the endpoint.

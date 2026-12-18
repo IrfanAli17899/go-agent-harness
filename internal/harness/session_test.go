@@ -12,9 +12,12 @@ import (
 
 var ctx = context.Background()
 
-// fakeProvider is an in-memory llm.Provider. Streaming calls return reply with usage;
+// fakeProvider is an in-memory llm.Provider. Streaming calls return the next scripted
+// response, or reply with usage once the script is used up (or streamErr, if set);
 // Complete calls return summary (or, with MaxTokens 1, a probe). It records every request.
 type fakeProvider struct {
+	script            []*llm.Response
+	streamErr         error
 	reply             string
 	inTokens, outToks int
 	summary           string
@@ -25,6 +28,14 @@ type fakeProvider struct {
 
 func (f *fakeProvider) Stream(_ context.Context, req llm.Request, onDelta func(llm.Kind, string)) (*llm.Response, error) {
 	f.requests = append(f.requests, req)
+	if len(f.script) > 0 {
+		r := f.script[0]
+		f.script = f.script[1:]
+		return r, nil
+	}
+	if f.streamErr != nil {
+		return nil, f.streamErr
+	}
 	if f.reply != "" {
 		onDelta(llm.KindText, f.reply)
 	}
@@ -71,7 +82,7 @@ func TestNewSessionRejectsBadCtxLimit(t *testing.T) {
 	}
 }
 
-func noop(llm.Kind, string) {}
+var noop Events
 
 func chatN(t *testing.T, s *Session, n int) {
 	t.Helper()
@@ -126,7 +137,7 @@ func TestCompactSummarizesOldTurnsAndKeepsRecent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Summarized != 2 || c.Kept != keepMessages || len(s.history) != keepMessages {
+	if c.Summarized != 2 || c.Kept != 2*keepTurns || len(s.history) != 2*keepTurns {
 		t.Fatalf("result=%+v history=%d", c, len(s.history))
 	}
 	if s.summary != "dog is Bolt" {
@@ -159,7 +170,7 @@ func TestCompactKeepsHistoryOnEmptySummary(t *testing.T) {
 
 func TestCompactNothingToCompact(t *testing.T) {
 	s := newTestSession(&fakeProvider{reply: "ok"}, Config{})
-	chatN(t, s, 2) // exactly keepMessages
+	chatN(t, s, keepTurns) // nothing older than the kept turns
 	if _, err := s.Compact(ctx); !errors.Is(err, ErrNothingToCompact) {
 		t.Fatalf("err = %v, want ErrNothingToCompact", err)
 	}
@@ -178,8 +189,8 @@ func TestChatAutoCompactsNearLimit(t *testing.T) {
 	if res.Compacted == nil || res.CompactErr != nil {
 		t.Fatalf("want auto-compaction, got compacted=%v err=%v", res.Compacted, res.CompactErr)
 	}
-	if len(s.history) != keepMessages {
-		t.Errorf("history = %d, want %d", len(s.history), keepMessages)
+	if len(s.history) != 2*keepTurns {
+		t.Errorf("history = %d, want %d", len(s.history), 2*keepTurns)
 	}
 }
 
@@ -274,7 +285,7 @@ func TestSetProviderMidChatCarriesHistoryAndSummary(t *testing.T) {
 	}
 
 	req := b.requests[0]
-	if req.Model != "b-model" || len(req.Messages) != keepMessages+1 || !strings.Contains(req.System, "dog is Bolt") {
+	if req.Model != "b-model" || len(req.Messages) != 2*keepTurns+1 || !strings.Contains(req.System, "dog is Bolt") {
 		t.Errorf("b got model=%q messages=%d system=%q, want history and summary carried over",
 			req.Model, len(req.Messages), req.System)
 	}

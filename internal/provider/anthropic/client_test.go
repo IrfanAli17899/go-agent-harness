@@ -68,10 +68,15 @@ func TestStreamAssemblesTextThinkingAndUsage(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		sse(w,
 			`{"type":"message_start","message":{"usage":{"input_tokens":12}}}`,
-			`{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}`,
-			`{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}`,
-			`{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}`,
-			`{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":""}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}}`,
+			`{"type":"content_block_stop","index":1}`,
 			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`,
 		)
 	})
@@ -98,13 +103,101 @@ func TestStreamAssemblesTextThinkingAndUsage(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("deltas = %v, want %v (empty chunks must be skipped)", got, want)
 	}
+	wantBlocks := []llm.Block{
+		{Type: llm.BlockThinking, Text: "hmm", Signature: "sig"},
+		{Type: llm.BlockText, Text: "Hello"},
+	}
+	if fmt.Sprint(r.Content) != fmt.Sprint(wantBlocks) {
+		t.Errorf("content = %+v, want %+v (thinking must keep its signature)", r.Content, wantBlocks)
+	}
+}
+
+func TestStreamAssemblesToolUse(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(w,
+			`{"type":"message_start","message":{"usage":{"input_tokens":20}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file","input":{}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \"a.go\"}"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_2","name":"list_dir","input":{}}}`,
+			`{"type":"content_block_stop","index":1}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`,
+		)
+	})
+	r, err := c.Stream(ctx, userReq("read a.go"), func(llm.Kind, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uses := r.ToolUses()
+	if r.StopReason != llm.StopToolUse || len(uses) != 2 {
+		t.Fatalf("stop=%q uses=%+v, want tool_use with 2 calls", r.StopReason, uses)
+	}
+	if uses[0].ID != "tu_1" || uses[0].Name != "read_file" || string(uses[0].Input) != `{"path": "a.go"}` {
+		t.Errorf("first call = %+v %s", uses[0], uses[0].Input)
+	}
+	if string(uses[1].Input) != "{}" {
+		t.Errorf("call with no input deltas has input %s, want {}", uses[1].Input)
+	}
+}
+
+func TestStreamDropsTruncatedToolUse(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(w,
+			`{"type":"message_start","message":{"usage":{"input_tokens":20}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Reading"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file","input":{}}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"a."}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}`,
+		)
+	})
+	r, err := c.Stream(ctx, userReq("read a.go"), func(llm.Kind, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.ToolUses()) != 0 || r.Text() != "Reading" {
+		t.Errorf("content = %+v, want the text kept and the cut-off tool call dropped", r.Content)
+	}
+}
+
+func TestToWireBlocks(t *testing.T) {
+	req := llm.Request{
+		Model: "m",
+		Tools: []llm.Tool{{Name: "read_file", Description: "Read a file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Messages: []llm.Message{
+			llm.TextMessage(llm.RoleUser, "read a.go"),
+			{Role: llm.RoleAssistant, Content: []llm.Block{
+				{Type: llm.BlockThinking, Text: "", Signature: "sig"},
+				{Type: llm.BlockToolUse, ID: "tu_1", Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)},
+			}},
+			{Role: llm.RoleUser, Content: []llm.Block{
+				{Type: llm.BlockToolResult, ToolUseID: "tu_1", Text: "no such file", IsError: true},
+			}},
+		},
+	}
+	b, err := json.Marshal(toWire(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"model":"m","messages":[` +
+		`{"role":"user","content":[{"type":"text","text":"read a.go"}]},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig"},` +
+		`{"type":"tool_use","id":"tu_1","name":"read_file","input":{"path":"a.go"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"no such file","is_error":true}]}],` +
+		`"tools":[{"name":"read_file","description":"Read a file","input_schema":{"type":"object"}}]}`
+	if string(b) != want {
+		t.Errorf("body =\n%s\nwant\n%s", b, want)
+	}
 }
 
 func TestStreamWithoutStopReasonIsAnError(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		sse(w,
 			`{"type":"message_start","message":{"usage":{"input_tokens":3}}}`,
-			`{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cut"}}`,
 		)
 	})
 	if _, err := c.Stream(ctx, userReq("hi"), func(llm.Kind, string) {}); err == nil {
@@ -158,8 +251,8 @@ func TestCompleteSendsWireFormat(t *testing.T) {
 	if b, _ := json.Marshal(got); string(b) != wantBody {
 		t.Errorf("body =\n%s\nwant\n%s", b, wantBody)
 	}
-	if r.Text() != "ok" || len(r.Content) != 1 || r.StopReason != llm.StopMaxTokens {
-		t.Errorf("response = %+v, want text-only blocks and max_tokens", r)
+	if r.Text() != "ok" || len(r.Content) != 2 || r.Content[0].Type != llm.BlockThinking || r.StopReason != llm.StopMaxTokens {
+		t.Errorf("response = %+v, want thinking kept, text ok, and max_tokens", r)
 	}
 }
 
