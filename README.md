@@ -29,13 +29,18 @@ Needs Go 1.26+ and an Anthropic API key (or a local model, below).
 ```bash
 git clone https://github.com/IrfanAli17899/go-agent-harness
 cd go-agent-harness
-go build -o harness ./cmd/cli
+make install   # builds ./cmd/cli as `harness` into $(go env GOPATH)/bin
 ```
+
+Make sure `$(go env GOPATH)/bin` is on your `PATH`. Then, from any folder:
 
 ```bash
 export ANTHROPIC_API_KEY=...   # better: load it from a file in a subshell, so it never lands in your shell history
-./harness -dir /path/to/a/throwaway/project
+cd /path/to/a/throwaway/project
+harness
 ```
+
+It works on the folder you run it from (or `-dir`). Don't run it in your home folder: `bash` can reach anything you can.
 
 Then type a task, for example `the tests fail, find out why and fix them`.
 
@@ -44,7 +49,7 @@ Then type a task, for example `the tests fail, find out why and fix them`.
 Any server that speaks the Anthropic Messages format works. LM Studio and Ollama both do:
 
 ```bash
-ANTHROPIC_BASE_URL=http://localhost:1234 ./harness -model qwen3-4b-instruct-2507-mlx
+ANTHROPIC_BASE_URL=http://localhost:1234 harness -model qwen3-4b-instruct-2507-mlx
 ```
 
 Small local models are a good way to see agents fail: invalid tool calls, claimed work that never happened. Haiku 5.5 is the default model.
