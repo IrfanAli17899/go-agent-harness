@@ -23,9 +23,9 @@ func main() {
 	providerName := flag.String("provider", provider.Default, "model provider: "+strings.Join(provider.Names(), ", "))
 	model := flag.String("model", "", "model name (default: the provider's default)")
 	system := flag.String("system", "", "<system-prompt>")
-	dir := flag.String("dir", ".", "project root: tools cannot reach files outside it")
+	dir := flag.String("dir", ".", "project root for the file tools (bash is not confined to it)")
 	think := flag.Bool("think", false, "stream the model's thinking to stderr (dimmed)")
-	ctxLimit := flag.Int("ctx", 2000, "token budget for history before compaction (client-side)")
+	ctxLimit := flag.Int("ctx", 100000, "token budget for history before compaction (client-side)")
 	mcpPath := flag.String("mcp", "", "MCP servers config (default: .mcp.json in -dir, if present)")
 	flag.Parse()
 
