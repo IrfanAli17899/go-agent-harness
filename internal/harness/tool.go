@@ -23,11 +23,18 @@ type Previewer interface {
 	Preview(input json.RawMessage) string
 }
 
+// FullPreviewer is an optional Tool method for a tool whose Preview may leave something
+// out: the same description, complete, so nobody has to approve what they cannot see.
+type FullPreviewer interface {
+	FullPreview(input json.RawMessage) string
+}
+
 type ToolCall struct {
 	ID      string
 	Name    string
 	Input   json.RawMessage
 	Preview string // set when the tool is a Previewer
+	Full    string // set only when Preview left something out
 }
 
 type ToolResult struct {
@@ -75,6 +82,11 @@ func (s *Session) runTools(ctx context.Context, uses []llm.Block, ev Events) []l
 		calls[i] = ToolCall{ID: u.ID, Name: u.Name, Input: u.Input}
 		if p, ok := s.tools[u.Name].(Previewer); ok {
 			calls[i].Preview = p.Preview(u.Input)
+		}
+		if p, ok := s.tools[u.Name].(FullPreviewer); ok {
+			if full := p.FullPreview(u.Input); full != calls[i].Preview {
+				calls[i].Full = full
+			}
 		}
 		ev.ToolCall(calls[i])
 		allowed[i], results[i] = s.check(calls[i], ev.Approve)
