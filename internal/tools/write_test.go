@@ -81,7 +81,7 @@ func TestWriteToolsNeedApprovalAndStayInRoot(t *testing.T) {
 }
 
 func TestPrefixLinesCapsPreview(t *testing.T) {
-	got := prefixLines(strings.Repeat("x\n", previewLines+3), "+ ")
+	got := prefixLines(strings.Repeat("x\n", previewLines+3), "+ ", previewLines)
 	if strings.Count(got, "+ x") != previewLines || !strings.HasSuffix(got, "... 3 more lines") {
 		t.Errorf("preview = %q", got)
 	}

@@ -107,13 +107,13 @@ func TestReadFileRefusesSecrets(t *testing.T) {
 	}
 
 	tool := ReadFile{Root: root}
-	for _, path := range []string{".env", ".env.local", "server.KEY", "id_rsa", "id_ed25519.pub", "cert.pem", "innocent.txt", "sub/up.txt", "./sub/../.env"} {
+	for _, path := range []string{".env", ".env.local", "server.KEY", "id_rsa", "cert.pem", "innocent.txt", "sub/up.txt", "./sub/../.env"} {
 		got, err := tool.Run(ctx, []byte(`{"path":"`+path+`"}`))
 		if err == nil || !strings.Contains(err.Error(), "refused") {
 			t.Errorf("%s: got %q, %v; want refused", path, got, err)
 		}
 	}
-	for _, path := range []string{".env.example", "notes.txt"} {
+	for _, path := range []string{".env.example", "notes.txt", "id_ed25519.pub"} {
 		if _, err := tool.Run(ctx, []byte(`{"path":"`+path+`"}`)); err != nil {
 			t.Errorf("%s: %v; want it readable", path, err)
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
+	"github.com/IrfanAli17899/go-agent-harness/internal/text"
 )
 
 const (
@@ -95,7 +96,7 @@ var riskyPatterns = []struct {
 	{regexp.MustCompile(`(^|[;&|(\s])(dd|mkfs\S*|diskutil)\s|chmod\s+-R|chown\s+-R`), "changes disks or permissions"},
 }
 
-var wordSplit = regexp.MustCompile(`[\s;&|<>'"=()]+`)
+var wordSplit = regexp.MustCompile(`[\s;&|<>'"=():]+`)
 
 // risks lists what a command may do that deserves attention, in a fixed order.
 func risks(command string) []string {
@@ -106,7 +107,7 @@ func risks(command string) []string {
 		}
 	}
 	for _, w := range wordSplit.Split(command, -1) {
-		if secretName(filepath.Base(w)) || strings.Contains(w, ".ssh/") || strings.Contains(w, ".aws/") {
+		if secretPath(filepath.ToSlash(w)) {
 			out = append(out, "touches a secrets file")
 			break
 		}
@@ -122,7 +123,7 @@ func (t Bash) Run(ctx context.Context, input json.RawMessage) (string, error) {
 	if strings.TrimSpace(in.Command) == "" {
 		return "", errors.New("command is empty")
 	}
-	if in.TimeoutSeconds < 0 || time.Duration(in.TimeoutSeconds)*time.Second > maxTimeout {
+	if in.TimeoutSeconds < 0 || in.TimeoutSeconds > int(maxTimeout/time.Second) { // compared as seconds: the product can overflow
 		return "", fmt.Errorf("timeout_seconds must be between 1 and %d", int(maxTimeout.Seconds()))
 	}
 	if in.Background {
@@ -137,11 +138,11 @@ func (t Bash) Run(ctx context.Context, input json.RawMessage) (string, error) {
 	} else if timeout == 0 {
 		timeout = defaultTimeout
 	}
-	jb, err := launch(t.Dir, in.Command)
+	jb, err := t.Jobs.launch(t.Dir, in.Command)
 	if err != nil {
 		return "", err
 	}
-	defer t.Jobs.track(jb)()
+	defer t.Jobs.untrack(jb)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -195,5 +196,6 @@ func (c *capped) String() string {
 	if c.dropped == 0 {
 		return string(c.head) + string(c.tail)
 	}
-	return fmt.Sprintf("%s\n[... %d bytes cut ...]\n%s", c.head, c.dropped, c.tail)
+	return fmt.Sprintf("%s\n[... %d bytes cut ...]\n%s",
+		text.Head(string(c.head), len(c.head)), c.dropped, text.Tail(string(c.tail)))
 }

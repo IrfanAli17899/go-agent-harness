@@ -14,6 +14,7 @@ import (
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
 	"github.com/IrfanAli17899/go-agent-harness/internal/proc"
+	"github.com/IrfanAli17899/go-agent-harness/internal/text"
 )
 
 const (
@@ -33,6 +34,8 @@ type Jobs struct {
 	bg   map[string]*job
 	fg   map[*job]bool
 	next int
+
+	closed bool // set by Close: nothing may start afterwards
 }
 
 type job struct {
@@ -43,7 +46,7 @@ type job struct {
 	started     time.Time
 	done        chan struct{}
 	exitErr     error
-	stopped     bool
+	stopped     bool // guarded by Jobs.mu
 }
 
 func NewJobs() *Jobs {
@@ -71,23 +74,36 @@ func launch(dir, command string) (*job, error) {
 	return jb, nil
 }
 
-// track registers a running foreground job, so Close can stop it, until the returned
-// func is called. A nil Jobs tracks nothing.
-func (j *Jobs) track(jb *job) (untrack func()) {
+// launch starts command as a foreground job that Close can stop, until untrack or adopt.
+// Starting and registering happen under one lock, so a command can never slip in between
+// Close killing everything and the program exiting. A nil Jobs tracks nothing.
+func (j *Jobs) launch(dir, command string) (*job, error) {
 	if j == nil {
-		return func() {}
+		return launch(dir, command)
 	}
 	j.mu.Lock()
-	j.fg[jb] = true
-	j.mu.Unlock()
-	return func() {
-		j.mu.Lock()
-		delete(j.fg, jb)
-		j.mu.Unlock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return nil, errors.New("the harness is shutting down; no new commands")
 	}
+	jb, err := launch(dir, command)
+	if err != nil {
+		return nil, err
+	}
+	j.fg[jb] = true
+	return jb, nil
 }
 
-// adopt makes a running job a background job with an id, if there is room.
+func (j *Jobs) untrack(jb *job) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	delete(j.fg, jb)
+	j.mu.Unlock()
+}
+
+// adopt turns a foreground job into a background job with an id, if there is room.
 func (j *Jobs) adopt(jb *job) bool {
 	if j == nil {
 		return false
@@ -100,22 +116,24 @@ func (j *Jobs) adopt(jb *job) bool {
 			running++
 		}
 	}
-	if running >= maxJobs {
+	if running >= maxJobs || j.closed {
 		return false
 	}
 	j.next++
 	jb.id = fmt.Sprintf("bg%d", j.next)
 	j.bg[jb.id] = jb
+	delete(j.fg, jb)
 	return true
 }
 
 func (j *Jobs) start(dir, command string) (string, error) {
-	jb, err := launch(dir, command)
+	jb, err := j.launch(dir, command)
 	if err != nil {
 		return "", err
 	}
 	if !j.adopt(jb) {
 		stop(jb)
+		j.untrack(jb)
 		return "", fmt.Errorf("%d background processes are already running; stop one with bash_kill first", maxJobs)
 	}
 	select {
@@ -234,13 +252,16 @@ func (j *Jobs) kill(id string) (string, error) {
 	case <-time.After(5 * time.Second):
 		return "", fmt.Errorf("%s did not stop within 5s", id)
 	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	return jb.status(), nil
 }
 
 // Close stops every process bash started, background and foreground, and waits briefly
-// for background ones to exit.
+// for background ones to exit. Nothing can be started afterwards.
 func (j *Jobs) Close() {
 	j.mu.Lock()
+	j.closed = true
 	var waits []chan struct{}
 	for _, jb := range j.bg {
 		if !jb.exited() {
@@ -250,7 +271,9 @@ func (j *Jobs) Close() {
 		}
 	}
 	for jb := range j.fg {
-		proc.KillGroup(jb.cmd)
+		if !jb.exited() { // a finished one's pid may belong to another process by now
+			proc.KillGroup(jb.cmd)
+		}
 	}
 	j.mu.Unlock()
 
@@ -288,8 +311,9 @@ func (jb *job) exited() bool {
 	}
 }
 
+// status describes jb; the caller holds Jobs.mu.
 func (jb *job) status() string {
-	head := fmt.Sprintf("%s ($ %s): ", jb.id, short1(jb.command, 80))
+	head := fmt.Sprintf("%s ($ %s): ", jb.id, text.Line(jb.command, 80))
 	if !jb.exited() {
 		return head + fmt.Sprintf("running for %s (pid %d)", time.Since(jb.started).Round(time.Second), jb.cmd.Process.Pid)
 	}
@@ -304,17 +328,6 @@ func (jb *job) status() string {
 		return head + "failed: " + jb.exitErr.Error()
 	}
 	return head + "exited with code 0"
-}
-
-func short1(s string, n int) string {
-	s, _, cut := strings.Cut(s, "\n")
-	if len(s) > n {
-		s, cut = s[:n], true
-	}
-	if cut {
-		s += "…"
-	}
-	return s
 }
 
 // logBuf is a concurrency-safe output buffer that keeps the last jobLogMax bytes.
@@ -385,7 +398,7 @@ func (t BashOutput) Run(ctx context.Context, input json.RawMessage) (string, err
 	if err := decode(input, &in); err != nil {
 		return "", err
 	}
-	if in.WaitSeconds < 0 || time.Duration(in.WaitSeconds)*time.Second > maxTimeout {
+	if in.WaitSeconds < 0 || in.WaitSeconds > int(maxTimeout/time.Second) {
 		return "", fmt.Errorf("wait_seconds must be between 1 and %d", int(maxTimeout.Seconds()))
 	}
 	if in.WaitSeconds > 0 {

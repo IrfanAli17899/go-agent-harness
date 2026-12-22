@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/IrfanAli17899/go-agent-harness/internal/text"
 )
 
 // maxOutput caps what one tool call returns to the model, so a big file cannot flood the context.
@@ -17,7 +19,7 @@ func truncate(s string) string {
 	if len(s) <= maxOutput {
 		return s
 	}
-	return s[:maxOutput] + fmt.Sprintf("\n[truncated: showing %d of %d bytes]", maxOutput, len(s))
+	return text.Head(s, maxOutput) + fmt.Sprintf("\n[truncated: showing %d of %d bytes]", maxOutput, len(s))
 }
 
 // decode parses a tool's JSON input into v. Unknown fields are an error, so a model that
