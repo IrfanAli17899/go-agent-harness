@@ -172,8 +172,12 @@ func writeAtomic(root *os.Root, p string, data []byte) (err error) {
 		return fmt.Errorf("%s is read-only", p)
 	}
 
+	perm := fs.FileMode(0o644)
+	if old != nil {
+		perm = old.Mode().Perm() // from the start: a private file's new content is never readable by others
+	}
 	tmp := path.Join(path.Dir(p), ".harness-"+rand.Text()+".tmp")
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
@@ -184,7 +188,7 @@ func writeAtomic(root *os.Root, p string, data []byte) (err error) {
 	}()
 	_, err = f.Write(data)
 	if err == nil && old != nil {
-		err = f.Chmod(old.Mode().Perm())
+		err = f.Chmod(perm) // the umask may have removed some
 	}
 	if err == nil {
 		err = f.Sync()

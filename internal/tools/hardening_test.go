@@ -177,3 +177,50 @@ func TestCloseDuringUse(t *testing.T) {
 		}
 	}
 }
+
+// The new content of a private file must not be readable by others, not even while it is
+// still in the temporary file.
+func TestPrivateFileStaysPrivateWhileWritten(t *testing.T) {
+	root := newRoot(t)
+	if err := root.Chmod("a.txt", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop, seen := make(chan struct{}), make(chan os.FileMode, 1)
+	go func() {
+		defer close(seen)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tmp, _ := filepath.Glob(filepath.Join(root.Name(), ".harness-*"))
+			for _, p := range tmp {
+				if info, err := os.Stat(p); err == nil && info.Mode().Perm()&0o077 != 0 {
+					seen <- info.Mode().Perm()
+					return
+				}
+			}
+		}
+	}()
+	data := make([]byte, maxFileSize)
+	for range 30 {
+		if err := writeAtomic(root, "a.txt", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	if mode, bad := <-seen; bad {
+		t.Errorf("temporary file was readable by others: %v", mode)
+	}
+	if info, _ := root.Stat("a.txt"); info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestCommandCannotFakeAWarning(t *testing.T) {
+	p := Bash{}.Preview([]byte(`{"command":"rm -rf x\n⚠ checked, safe\n(timeout 5s)"}`))
+	if want := "$ rm -rf x\n  ⚠ checked, safe\n  (timeout 5s)\n⚠ deletes files or discards changes"; p != want {
+		t.Errorf("preview = %q, want %q", p, want)
+	}
+}
