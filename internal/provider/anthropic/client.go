@@ -17,6 +17,7 @@ const (
 	DefaultBaseURL = "https://api.anthropic.com"
 	DefaultModel   = "claude-haiku-5-5"
 	apiVersion     = "2026-10-21"
+	maxStream      = 32 << 20 // bytes of one streamed reply; far above any real answer
 )
 
 // Client is an llm.Provider for servers that speak the Anthropic Messages API.
@@ -33,7 +34,7 @@ func New(base, key string) *Client {
 	if base == "" {
 		base = DefaultBaseURL
 	}
-	return &Client{base: base, key: key, http: http.DefaultClient}
+	return &Client{base: base, key: key, http: httpjson.NewClient()}
 }
 
 // FromEnv builds a client from ANTHROPIC_API_KEY and, if set, ANTHROPIC_BASE_URL.
@@ -71,7 +72,11 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
+	size := 0
 	for sc.Scan() {
+		if size += len(sc.Bytes()); size > maxStream {
+			return nil, fmt.Errorf("stream over %d bytes", maxStream)
+		}
 		data, found := strings.CutPrefix(sc.Text(), "data: ")
 		if !found {
 			continue
@@ -92,7 +97,7 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 			w.Content = append(w.Content, ev.ContentBlock)
 			bufs = append(bufs, &strings.Builder{})
 		case "content_block_delta":
-			if ev.Index >= len(w.Content) {
+			if ev.Index < 0 || ev.Index >= len(w.Content) {
 				return nil, fmt.Errorf("delta for unknown content block %d", ev.Index)
 			}
 			buf := bufs[ev.Index]
