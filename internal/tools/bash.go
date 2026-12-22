@@ -67,7 +67,8 @@ func (Bash) Preview(input json.RawMessage) string {
 	if decode(input, &in) != nil {
 		return "invalid input"
 	}
-	out := "$ " + in.Command
+	// Later lines are indented, so no part of the command can pose as a note of ours below it.
+	out := "$ " + strings.ReplaceAll(in.Command, "\n", "\n  ")
 	switch {
 	case in.Background:
 		out += "\n(keeps running in the background)"
