@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -45,6 +44,12 @@ func (t ListDir) Run(_ context.Context, input json.RawMessage) (string, error) {
 	}
 	if in.Path == "" {
 		in.Path = "."
+	}
+	// Checked before opening: opening a named pipe would block.
+	if info, err := t.Root.Stat(in.Path); err != nil {
+		return "", err
+	} else if !info.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", in.Path)
 	}
 	f, err := t.Root.Open(in.Path)
 	if err != nil {
@@ -89,69 +94,17 @@ func (t ReadFile) Run(_ context.Context, input json.RawMessage) (string, error) 
 	if err := decode(input, &in); err != nil {
 		return "", err
 	}
-	if isSecret(t.Root, in.Path) {
-		return "", fmt.Errorf("refused: %s looks like a secrets file (env file, key, or certificate); "+
-			"ask the user for the specific value you need instead", in.Path)
-	}
-	info, err := t.Root.Stat(in.Path)
+	p, err := resolve(t.Root, in.Path)
 	if err != nil {
 		return "", err
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("%s is a directory; use list_dir", in.Path)
+	if p.secret {
+		return "", fmt.Errorf("refused: %s looks like a secrets file (env file, key, or certificate); "+
+			"ask the user for the specific value you need instead", in.Path)
 	}
-	if info.Size() > maxFileSize {
-		return "", fmt.Errorf("%s is %d bytes; files over %d bytes are not read", in.Path, info.Size(), maxFileSize)
-	}
-	data, err := t.Root.ReadFile(in.Path)
+	data, _, err := readRegular(t.Root, p)
 	if err != nil {
 		return "", err
 	}
 	return truncate(string(data)), nil
-}
-
-// maxLinks bounds how many symlinks isSecret follows before refusing.
-const maxLinks = 10
-
-// isSecret reports whether name is a secrets file, either by its own name or through a
-// symlink to one: "notes.txt -> .env" must be refused too. An unresolvable link counts as
-// not secret, since Root will then fail to read it anyway.
-func isSecret(root *os.Root, name string) bool {
-	for range maxLinks {
-		if secretName(filepath.Base(name)) {
-			return true
-		}
-		info, err := root.Lstat(name)
-		if err != nil || info.Mode()&fs.ModeSymlink == 0 {
-			return false
-		}
-		target, err := root.Readlink(name)
-		if err != nil {
-			return false
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(name), target)
-		}
-		name = target
-	}
-	return true
-}
-
-// secretName matches file names that usually hold credentials. Templates such as
-// .env.example are allowed: they exist to be read.
-func secretName(base string) bool {
-	b := strings.ToLower(base)
-	switch {
-	case b == ".env.example", b == ".env.sample", b == ".env.template":
-		return false
-	case b == ".env", strings.HasPrefix(b, ".env."), b == ".netrc", b == ".pgpass":
-		return true
-	case strings.HasPrefix(b, "id_rsa"), strings.HasPrefix(b, "id_ed25519"), strings.HasPrefix(b, "id_ecdsa"):
-		return true
-	}
-	switch filepath.Ext(b) {
-	case ".pem", ".key", ".p12", ".pfx":
-		return true
-	}
-	return false
 }
