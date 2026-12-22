@@ -17,6 +17,9 @@ const protocolVersion = "2025-11-25"
 
 var supportedVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
+// maxAnswers bounds how many of the server's requests are answered at once.
+const maxAnswers = 8
+
 // Client is a connection to one MCP server. Requests are matched to responses by id, so
 // several calls can be in flight on one connection.
 type Client struct {
@@ -27,6 +30,7 @@ type Client struct {
 	mu      sync.Mutex
 	next    int64
 	pending map[int64]chan message
+	answers chan struct{} // slots for replies in progress; see readLoop
 	done    chan struct{} // closed when the connection ends
 	err     error         // why it ended; set before done closes
 }
@@ -50,7 +54,8 @@ func (e *rpcError) Error() string { return fmt.Sprintf("%s (code %d)", e.Message
 // connect runs the MCP handshake over t: initialize, check the version, then the
 // initialized notification. Only then may tools be listed or called.
 func connect(ctx context.Context, name string, t Transport) (*Client, error) {
-	c := &Client{Name: name, t: t, pending: map[int64]chan message{}, done: make(chan struct{})}
+	c := &Client{Name: name, t: t, pending: map[int64]chan message{},
+		answers: make(chan struct{}, maxAnswers), done: make(chan struct{})}
 	go c.readLoop()
 
 	var init struct {
@@ -157,7 +162,16 @@ func (c *Client) readLoop() {
 		}
 		switch {
 		case m.Method != "" && len(m.ID) > 0:
-			go c.answer(m)
+			// A server that floods us with requests gets some of them ignored. Waiting for a
+			// slot here instead would hold up the responses behind them.
+			select {
+			case c.answers <- struct{}{}:
+				go func() {
+					defer func() { <-c.answers }()
+					c.answer(m)
+				}()
+			default:
+			}
 		case m.Method != "":
 		default:
 			var id int64
@@ -166,6 +180,7 @@ func (c *Client) readLoop() {
 			}
 			c.mu.Lock()
 			ch := c.pending[id]
+			delete(c.pending, id) // a second response with this id finds nobody, so ch <- m never blocks
 			c.mu.Unlock()
 			if ch != nil {
 				ch <- m

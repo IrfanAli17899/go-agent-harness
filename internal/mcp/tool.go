@@ -1,18 +1,26 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
+	"github.com/IrfanAli17899/go-agent-harness/internal/text"
 )
 
 const (
 	maxResult   = 10_000 // tool result bytes sent to the model
 	maxToolName = 64
+	maxDesc     = 2_000 // of a tool description: it is sent with every request
+	maxPreview  = 300
+	callTimeout = 10 * time.Minute // a server that never answers must not hang the turn
 )
 
 // Tool offers one MCP server tool to the agent. It has the same methods as every
@@ -32,6 +40,9 @@ func (t *Tool) Spec() llm.Tool {
 	if desc == "" {
 		desc = t.info.Name
 	}
+	if short := text.Head(desc, maxDesc); short != desc {
+		desc = short + "… [cut]"
+	}
 	return llm.Tool{Name: t.name, Description: desc, InputSchema: schema}
 }
 
@@ -41,37 +52,62 @@ func (t *Tool) NeedsApproval() bool { return true }
 
 func (t *Tool) Preview(input json.RawMessage) string {
 	in := string(input)
-	if len(in) > 300 {
-		in = in[:300] + "…"
+	if short := text.Head(in, maxPreview); short != in {
+		in = fmt.Sprintf("%s\n  ... %d more bytes", short, len(in)-len(short))
 	}
+	return t.describe(in)
+}
+
+// FullPreview is Preview with the whole input, laid out to be read.
+func (t *Tool) FullPreview(input json.RawMessage) string {
+	if len(input) <= maxPreview {
+		return t.Preview(input)
+	}
+	var b bytes.Buffer
+	if json.Indent(&b, input, "", "  ") != nil {
+		return t.describe(string(input))
+	}
+	return t.describe(b.String())
+}
+
+func (t *Tool) describe(in string) string {
 	return fmt.Sprintf("mcp %s: %s %s", t.c.Name, t.info.Name, in)
 }
 
 func (t *Tool) Run(ctx context.Context, input json.RawMessage) (string, error) {
-	text, isError, err := t.c.CallTool(ctx, t.info.Name, input)
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	out, isError, err := t.c.CallTool(ctx, t.info.Name, input)
 	if err != nil {
 		return "", err
 	}
-	if len(text) > maxResult {
-		text = text[:maxResult] + fmt.Sprintf("\n[truncated: showing %d of %d bytes]", maxResult, len(text))
+	if len(out) > maxResult {
+		out = text.Head(out, maxResult) + fmt.Sprintf("\n[truncated: showing %d of %d bytes]", maxResult, len(out))
 	}
 	if isError {
-		if text == "" {
-			text = "the tool reported an error"
+		if out == "" {
+			out = "the tool reported an error"
 		}
-		return "", errors.New(text)
+		return "", errors.New(out)
 	}
-	return text, nil
+	return out, nil
 }
 
 var unsafeName = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
-// toolName is server__tool, with characters the model API rejects replaced, cut to its
-// length limit. The prefix keeps two servers' "search" tools apart.
+// toolName is server__tool, with characters the model API rejects replaced. A name over its
+// length limit is cut and gets a hash, so two long names with the same start stay apart. The prefix keeps two servers' "search" tools apart.
 func toolName(server, tool string) string {
 	n := unsafeName.ReplaceAllString(server, "_") + "__" + unsafeName.ReplaceAllString(tool, "_")
 	if len(n) > maxToolName {
-		n = n[:maxToolName]
+		return hashedName(server, tool)
 	}
 	return n
+}
+
+func hashedName(server, tool string) string {
+	n := unsafeName.ReplaceAllString(server, "_") + "__" + unsafeName.ReplaceAllString(tool, "_")
+	sum := sha256.Sum256([]byte(server + "\x00" + tool))
+	suffix := "_" + hex.EncodeToString(sum[:4])
+	return n[:min(len(n), maxToolName-len(suffix))] + suffix
 }

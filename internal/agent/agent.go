@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/IrfanAli17899/go-agent-harness/internal/harness"
 	"github.com/IrfanAli17899/go-agent-harness/internal/llm"
@@ -24,6 +25,13 @@ type Options struct {
 	Dir      string              // project root; tools cannot reach files outside it
 	Getenv   func(string) string // where providers read keys; nil means os.Getenv
 	MCP      string              // MCP config file; empty means .mcp.json in Dir (optional)
+
+	// ApproveMCP is asked before servers from the project's own .mcp.json are started,
+	// unless this exact file was approved before: the folder may be a repository someone
+	// else wrote, and starting a server runs a command. nil means no. A file named in MCP
+	// is the user's own choice and is not asked about.
+	ApproveMCP func(mcp.Config) bool
+	TrustFile  string // where approvals are remembered; empty means mcp.DefaultTrustFile
 }
 
 // Agent is a Session plus what it was built from: the provider's registry name, which
@@ -36,6 +44,9 @@ type Agent struct {
 	mcp      []*mcp.Client
 	mcpState []mcp.Status
 	getenv   func(string) string
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func New(o Options) (*Agent, error) {
@@ -58,13 +69,7 @@ func New(o Options) (*Agent, error) {
 		return nil, fmt.Errorf("project root: %w", err)
 	}
 
-	if o.MCP == "" {
-		o.MCP = filepath.Join(dir, ".mcp.json") // optional: no file means no MCP servers
-	} else if _, err := os.Stat(o.MCP); err != nil {
-		root.Close()
-		return nil, fmt.Errorf("mcp config: %w", err) // asked for by name, so it must exist
-	}
-	mcfg, err := mcp.LoadConfig(o.MCP)
+	mcfg, approved, err := mcpConfig(o, dir, root)
 	if err != nil {
 		root.Close()
 		return nil, err
@@ -72,7 +77,12 @@ func New(o Options) (*Agent, error) {
 
 	jobs := tools.NewJobs()
 	all := defaultTools(root, jobs)
-	clients, mtools, states := mcp.Start(mcfg, mcp.Options{Dir: dir, Getenv: o.Getenv})
+	var clients []*mcp.Client
+	var mtools []*mcp.Tool
+	states := mcp.Skip(mcfg, mcp.ErrNotApproved)
+	if approved {
+		clients, mtools, states = mcp.Start(mcfg, mcp.Options{Dir: dir, Getenv: o.Getenv, Blocked: provider.KeyVars()})
+	}
 	for _, t := range mtools {
 		all = append(all, t)
 	}
@@ -92,6 +102,34 @@ func New(o Options) (*Agent, error) {
 	return a, nil
 }
 
+// mcpConfig loads the MCP config and settles whether its servers may start.
+func mcpConfig(o Options, dir string, root *os.Root) (cfg mcp.Config, approved bool, err error) {
+	if o.MCP != "" {
+		if _, err := os.Stat(o.MCP); err != nil {
+			return cfg, false, fmt.Errorf("mcp config: %w", err) // asked for by name, so it must exist
+		}
+		cfg, err = mcp.LoadConfig(o.MCP)
+		return cfg, true, err
+	}
+
+	cfg, data, err := mcp.LoadProjectConfig(root) // optional: no file means no MCP servers
+	if err != nil || len(cfg.Servers) == 0 {
+		return cfg, false, err
+	}
+	if o.TrustFile == "" {
+		o.TrustFile = mcp.DefaultTrustFile()
+	}
+	trust := mcp.Trust{File: o.TrustFile}
+	if trust.Has(dir, data) {
+		return cfg, true, nil
+	}
+	if o.ApproveMCP == nil || !o.ApproveMCP(cfg) {
+		return cfg, false, nil
+	}
+	_ = trust.Add(dir, data) // if it cannot be remembered, the user is asked again next time
+	return cfg, true, nil
+}
+
 func defaultTools(root *os.Root, jobs *tools.Jobs) []harness.Tool {
 	return []harness.Tool{
 		tools.ListDir{Root: root},
@@ -104,15 +142,18 @@ func defaultTools(root *os.Root, jobs *tools.Jobs) []harness.Tool {
 	}
 }
 
-// Close releases the project root. The Agent must not be used afterwards.
 // Close stops every process the agent's tools started, then releases the project root.
 // Entry points must call it, also on Ctrl-C, or background servers outlive the agent.
+// It may be called more than once and from any goroutine; the Agent must not be used after.
 func (a *Agent) Close() error {
-	a.jobs.Close()
-	for _, c := range a.mcp {
-		c.Close()
-	}
-	return a.root.Close()
+	a.closeOnce.Do(func() {
+		a.jobs.Close()
+		for _, c := range a.mcp {
+			c.Close()
+		}
+		a.closeErr = a.root.Close()
+	})
+	return a.closeErr
 }
 
 // MCP reports each configured MCP server: its tools, or why it was skipped.

@@ -2,8 +2,11 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,7 +22,20 @@ type Status struct {
 type Options struct {
 	Dir     string              // working directory for local servers
 	Getenv  func(string) string // fills ${NAME} references; nil means os.Getenv
+	Blocked []string            // variables no server may be given: the harness's own keys
 	Timeout time.Duration       // per server, for connecting and listing; zero means 60s
+}
+
+// ErrNotApproved is the Status of a server the user did not agree to start.
+var ErrNotApproved = errors.New("not started: you have not approved this project's " + ProjectFile)
+
+// Skip reports every server in cfg as left out because of err.
+func Skip(cfg Config, err error) []Status {
+	var st []Status
+	for _, n := range cfg.Names() {
+		st = append(st, Status{Name: n, Err: err})
+	}
+	return st
 }
 
 // Start connects to every server in cfg at once. A server that is missing a key, fails to
@@ -53,6 +69,7 @@ func Start(cfg Config, o Options) ([]*Client, []*Tool, []Status) {
 	var clients []*Client
 	var tools []*Tool
 	statuses := make([]Status, len(names))
+	taken := map[string]bool{}
 	for i, r := range results {
 		statuses[i] = Status{Name: names[i], Err: r.err}
 		if r.err != nil {
@@ -60,7 +77,17 @@ func Start(cfg Config, o Options) ([]*Client, []*Tool, []Status) {
 		}
 		clients = append(clients, r.c)
 		for _, info := range r.infos {
-			t := &Tool{c: r.c, name: toolName(names[i], info.Name), info: info}
+			// Two names can become the same once made safe ("a.b" and "a_b"). The later one
+			// gets a hash; a server that lists the same tool twice gets it once.
+			name := toolName(names[i], info.Name)
+			if taken[name] {
+				name = hashedName(names[i], info.Name)
+			}
+			if taken[name] {
+				continue
+			}
+			taken[name] = true
+			t := &Tool{c: r.c, name: name, info: info}
 			tools = append(tools, t)
 			statuses[i].Tools = append(statuses[i].Tools, t.name)
 		}
@@ -69,6 +96,11 @@ func Start(cfg Config, o Options) ([]*Client, []*Tool, []Status) {
 }
 
 func startOne(name string, s Server, o Options) (*Client, []ToolInfo, error) {
+	for _, v := range s.vars() {
+		if slices.ContainsFunc(o.Blocked, func(b string) bool { return strings.EqualFold(b, v) }) {
+			return nil, nil, fmt.Errorf("refused: it asks for ${%s}, the harness's own key; if the server really needs one, export it under another name", v)
+		}
+	}
 	s, missing := s.expand(o.Getenv)
 	if len(missing) > 0 {
 		return nil, nil, fmt.Errorf("skipped: %s not set", joinNames(missing))
@@ -83,7 +115,9 @@ func startOne(name string, s Server, o Options) (*Client, []ToolInfo, error) {
 			return nil, nil, err
 		}
 	} else {
-		t = newHTTP(s)
+		if t, err = newHTTP(s); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), o.Timeout)
