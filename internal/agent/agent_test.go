@@ -24,6 +24,9 @@ func newTestAgent(t *testing.T, o Options) *Agent {
 	if o.CtxLimit == 0 {
 		o.CtxLimit = 1000
 	}
+	if o.TrustFile == "" {
+		o.TrustFile = filepath.Join(t.TempDir(), "trusted") // never the real user's
+	}
 	a, err := New(o)
 	if err != nil {
 		t.Fatal(err)

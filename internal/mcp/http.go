@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/IrfanAli17899/go-agent-harness/internal/httpjson"
 )
 
 // httpTransport speaks MCP's streamable HTTP transport: every client message is a POST
@@ -24,6 +28,7 @@ type httpTransport struct {
 	url     string
 	headers map[string]string
 	client  *http.Client
+	idle    time.Duration // how long a reply may stay silent
 	recv    chan []byte
 	ctx     context.Context // lives as long as the transport; streams read under it
 	cancel  context.CancelFunc
@@ -36,16 +41,28 @@ type httpTransport struct {
 	closed  bool
 }
 
-func newHTTP(s Server) *httpTransport {
+func newHTTP(s Server) (*httpTransport, error) {
+	u, err := url.Parse(s.URL)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("invalid url") // without the url: it may hold a key
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback(u.Hostname())) {
+		return nil, fmt.Errorf("refused: %s://%s is not https, so anyone on the network could read its keys and results (http is allowed only for this computer)", u.Scheme, u.Host)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &httpTransport{
 		url:     s.URL,
 		headers: s.Headers,
-		client:  &http.Client{},
+		client:  httpjson.NewClient(),
+		idle:    httpjson.IdleTimeout,
 		recv:    make(chan []byte, 16),
 		ctx:     ctx,
 		cancel:  cancel,
-	}
+	}, nil
+}
+
+func loopback(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 func (t *httpTransport) setProtocolVersion(v string) {
@@ -73,7 +90,8 @@ func (t *httpTransport) newRequest(ctx context.Context, method string, body []by
 	return req, nil
 }
 
-func (t *httpTransport) Send(_ context.Context, msg []byte) error {
+// Send posts one message. Cancelling ctx stops the request and any stream that answers it.
+func (t *httpTransport) Send(ctx context.Context, msg []byte) error {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -83,16 +101,32 @@ func (t *httpTransport) Send(_ context.Context, msg []byte) error {
 	t.mu.Unlock()
 	defer t.streams.Done()
 
-	req, err := t.newRequest(t.ctx, http.MethodPost, msg)
+	// The request ends with whichever comes first: the caller's ctx or the transport. A
+	// stream outlives Send, so it takes over the job of releasing both.
+	rctx, cancel := context.WithCancel(t.ctx)
+	unlink := context.AfterFunc(ctx, cancel)
+	release := func() { unlink(); cancel() }
+	streaming := false
+	defer func() {
+		if !streaming {
+			release()
+		}
+	}()
+
+	req, err := t.newRequest(rctx, http.MethodPost, msg)
 	if err != nil {
-		return err
+		return withoutURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := t.client.Do(req)
-	if err != nil {
-		return err
+	if ctx.Err() != nil && err != nil {
+		return ctx.Err()
 	}
+	if err != nil {
+		return withoutURL(err)
+	}
+	resp.Body = httpjson.IdleBody(resp.Body, t.idle, cancel)
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		t.mu.Lock()
 		t.session = sid
@@ -101,6 +135,7 @@ func (t *httpTransport) Send(_ context.Context, msg []byte) error {
 
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
 		resp.Body.Close()
+		t.noAnswer(msg, nil)
 		return nil
 	}
 	if resp.StatusCode >= 300 {
@@ -115,11 +150,13 @@ func (t *httpTransport) Send(_ context.Context, msg []byte) error {
 
 	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if ct == "text/event-stream" {
+		streaming = true
 		t.streams.Add(1)
 		go func() {
 			defer t.streams.Done()
+			defer release()
 			defer resp.Body.Close()
-			readSSE(resp.Body, t.push)
+			t.noAnswer(msg, readSSE(resp.Body, t.push))
 		}()
 		return nil
 	}
@@ -130,6 +167,7 @@ func (t *httpTransport) Send(_ context.Context, msg []byte) error {
 	}
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
+		t.noAnswer(msg, nil)
 		return nil
 	}
 	if body[0] == '[' { // a batch, from servers on older protocol versions
@@ -146,6 +184,32 @@ func (t *httpTransport) Send(_ context.Context, msg []byte) error {
 	return nil
 }
 
+// noAnswer ends the call that sent req, if it is still waiting once its reply is over: with
+// no more to come, it would wait forever. It takes the form of an error response, so it is
+// routed like one, and does nothing when the real response already arrived.
+func (t *httpTransport) noAnswer(req []byte, cause error) {
+	var m message
+	if json.Unmarshal(req, &m) != nil || m.Method == "" || len(m.ID) == 0 {
+		return
+	}
+	why := "the server's reply ended without a response"
+	if cause != nil {
+		why += ": " + cause.Error()
+	}
+	b, _ := json.Marshal(message{JSONRPC: "2.0", ID: m.ID, Error: &rpcError{Code: -32000, Message: why}})
+	t.push(b)
+}
+
+// withoutURL drops the address net/http puts in its errors. It may hold a key
+// (?apiKey=...), and these errors are shown to the user and sent to the model.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
 func (t *httpTransport) push(msg []byte) {
 	select {
 	case t.recv <- msg:
@@ -155,7 +219,7 @@ func (t *httpTransport) push(msg []byte) {
 
 // readSSE passes the data of each server-sent event to emit. Event names, ids and
 // comments carry nothing the client needs.
-func readSSE(r io.Reader, emit func([]byte)) {
+func readSSE(r io.Reader, emit func([]byte)) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), maxMessage)
 	var data []string
@@ -175,6 +239,7 @@ func readSSE(r io.Reader, emit func([]byte)) {
 		}
 	}
 	flush()
+	return sc.Err()
 }
 
 func (t *httpTransport) Recv() <-chan []byte { return t.recv }
@@ -198,6 +263,7 @@ func (t *httpTransport) Close() error {
 		t.cancel()
 		t.streams.Wait()
 		close(t.recv)
+		t.client.CloseIdleConnections()
 	})
 	return nil
 }
