@@ -287,3 +287,26 @@ func TestCountTokensDoesNotHideAuthErrors(t *testing.T) {
 		t.Fatalf("err = %v, want a real error, not ErrUnsupported (a bad key must not trigger a billed probe)", err)
 	}
 }
+
+func TestStreamRejectsBadBlockIndex(t *testing.T) {
+	for _, index := range []string{"-1", "7"} {
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			sse(w, `{"type":"content_block_delta","index":`+index+`,"delta":{"type":"text_delta","text":"x"}}`)
+		})
+		if _, err := c.Stream(ctx, userReq("hi"), func(llm.Kind, string) {}); err == nil || !strings.Contains(err.Error(), "unknown content block") {
+			t.Errorf("index %s: err = %v", index, err)
+		}
+	}
+}
+
+func TestKeyIsNotSentToAnotherOrigin(t *testing.T) {
+	var leaked string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked = r.Header.Get("x-api-key") }))
+	defer other.Close()
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	})
+	if _, err := c.Complete(ctx, userReq("hi")); err == nil || leaked != "" {
+		t.Errorf("err = %v, other server got key %q", err, leaked)
+	}
+}

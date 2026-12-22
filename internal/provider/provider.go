@@ -21,10 +21,12 @@ var ErrUnknown = errors.New("unknown provider")
 type entry struct {
 	fromEnv      func(getenv func(string) string) (llm.Provider, error)
 	defaultModel string
+	keys         []string // environment variables that hold its credentials
 }
 
 var registry = map[string]entry{
-	"anthropic": {fromEnv: anthropic.FromEnv, defaultModel: anthropic.DefaultModel},
+	"anthropic": {fromEnv: anthropic.FromEnv, defaultModel: anthropic.DefaultModel,
+		keys: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}},
 }
 
 // Names lists the registered providers in sorted order.
@@ -35,6 +37,16 @@ func Names() []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// KeyVars lists the environment variables that hold any provider's credentials. They belong
+// to the harness, so nothing else it starts may be given them.
+func KeyVars() []string {
+	var vars []string
+	for _, n := range Names() {
+		vars = append(vars, registry[n].keys...)
+	}
+	return vars
 }
 
 // New builds the named provider, reading its credentials through getenv (usually os.Getenv).
