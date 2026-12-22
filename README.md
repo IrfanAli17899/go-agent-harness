@@ -17,7 +17,7 @@ A small AI agent harness in Go, built from scratch to see what happens under the
 ## What it does
 
 - Reads, writes and edits files, and runs shell commands, including long ones in the background, like a dev server
-- Shows a preview of every edit and command, with red warnings on risky ones, and waits for `y`
+- Shows a preview of every edit and command, with red warnings on risky ones, and waits for `y` (`v` shows the parts a preview left out)
 - Connects to any MCP server, local (stdio) or remote (HTTP)
 - Works with Claude, or a local model through LM Studio or Ollama, and switches models mid-conversation
 - Summarizes older turns so long sessions stay within a token budget
@@ -80,9 +80,9 @@ Small local models are a good way to see agents fail: invalid tool calls, claime
 
 | Tool | Approval | Notes |
 |---|---|---|
-| `list_dir`, `read_file` | no | Confined to `-dir` by the OS (`os.Root`); refuses secrets files like `.env`, keys and certificates, even through a symlink |
-| `write_file`, `edit_file` | yes, with a diff preview | Confined to `-dir`; refuses secrets files and files over 1 MB |
-| `bash` | yes, with risk warnings | Real shell, **not confined**. API keys are stripped from its environment, 30 s default timeout (up to 600 s), output capped at 10 KB |
+| `list_dir`, `read_file` | no | Confined to `-dir` by the OS (`os.Root`); refuses secrets files like `.env`, `.aws/`, `.npmrc`, private keys and certificates, even through a symlink |
+| `write_file`, `edit_file` | yes, with a diff preview | Confined to `-dir`; refuses secrets files and files over 1 MB; shows where a symlink really leads; replaces files atomically |
+| `bash` | yes, with risk warnings | Real shell, **not confined**. API keys are left out of its environment (but a command runs as you, so it can still find them in other places, the harness's own process included), 30 s default timeout (up to 600 s), output capped at 10 KB |
 | `bash_output`, `bash_kill` | no | Read or stop background processes the agent started (at most 5); all are stopped when the harness exits |
 | MCP tools | yes | Every MCP tool call needs approval |
 
@@ -106,7 +106,9 @@ Put a `.mcp.json` in the project (same format as Claude Code and Claude Desktop)
 }
 ```
 
-Values can reference environment variables as `${NAME}` or `${NAME:-default}`, so the file holds references, never secrets. A server whose variables are missing is skipped. Remote servers support static headers; OAuth isn't supported yet.
+Values can reference environment variables as `${NAME}` or `${NAME:-default}`, so the file holds references, never secrets. A server whose variables are missing is skipped, and none may read the harness's own `ANTHROPIC_API_KEY`. Remote servers support static headers; OAuth isn't supported yet.
+
+Starting a server runs a command on your computer, and a `.mcp.json` may come with a repository you just cloned. So the harness first shows what each server would run, connect to and read from your environment, and asks. A yes is remembered for that folder until the file changes (it doesn't cover scripts the file points to). A config you name with `-mcp` counts as approved. Remote servers must use `https`, except on `localhost`.
 
 Every connected tool's description is sent with every request. Tavily's 5 tools took a "say hi" from 1,144 to 4,114 input tokens, so connect only what you need.
 
@@ -120,7 +122,8 @@ internal/llm       provider-neutral messages, blocks and the Provider interface
 internal/provider  registry and the Anthropic Messages adapter (raw HTTP + SSE streaming)
 internal/tools     files, bash, background processes
 internal/mcp       MCP client: stdio and streamable HTTP
-internal/proc      process groups, timeouts, env allowlist
+internal/proc      process groups, env allowlist
+internal/text      cutting text without breaking UTF-8
 ```
 
 The engine never prints anything itself; it returns results and events. The terminal is one front end, and a web or desktop UI can sit on the same core.
@@ -133,6 +136,7 @@ The engine never prints anything itself; it returns results and events. The term
 - **Tool descriptions are prompts.** Rewording the `bash` description took a 4B local model from a failed Next.js scaffold (six blind directory listings, then a false "done") to a working one in 36 seconds. Same model, different words.
 - **Trust the tool log, not the summary.** Small models report success over a failed command, or describe an edit they never made.
 - **Signed thinking breaks naive compaction.** After summarizing old turns, the API rejected the request: thinking blocks are bound to the exact history they came from. Fix: drop thinking from the turns that are kept.
+- **A summary is untrusted too.** Compaction used to put the summary in the system prompt, so text planted in a web page could come back as an instruction. It now travels as a user message marked as background.
 - **The model doesn't know what day it is.** Without the date in the system prompt, it searched the web for "latest version of Next.js 2025".
 
 ## Roadmap
