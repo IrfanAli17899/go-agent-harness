@@ -112,6 +112,34 @@ func TestStreamAssemblesTextThinkingAndUsage(t *testing.T) {
 	}
 }
 
+func TestStreamAcceptsDataWithoutASpace(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(w,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+		)
+		// A compact data field between ordinary events must not lose a delta.
+		fmt.Fprint(w, `data:
+
+data:{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+`)
+	})
+
+	var deltas strings.Builder
+	r, err := c.Stream(ctx, userReq("hi"), func(_ llm.Kind, text string) {
+		deltas.WriteString(text)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Text() != "Hello world" || deltas.String() != "Hello world" {
+		t.Fatalf("text = %q, deltas = %q, want Hello world", r.Text(), deltas.String())
+	}
+}
+
 func TestStreamAssemblesToolUse(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		sse(w,
