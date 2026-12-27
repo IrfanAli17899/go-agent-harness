@@ -46,10 +46,18 @@ func TestBackgroundServerRunsAndStops(t *testing.T) {
 	if !strings.Contains(got, "bg1") || !strings.Contains(got, "running") || !strings.Contains(got, "listening") {
 		t.Fatalf("start = %q", got)
 	}
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second); err != nil {
-		t.Fatalf("server not reachable: %v", err)
-	} else {
-		c.Close()
+	// A slow machine may need a while to start python, and until then connecting is refused.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server not reachable: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	out, err := BashOutput{j}.Run(ctx, []byte(`{"id":"bg1"}`))

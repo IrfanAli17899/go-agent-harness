@@ -208,6 +208,7 @@ func (s Server) expand(getenv func(string) string) (Server, []string) {
 	}
 	out.Env = subMap(s.Env, sub)
 	out.Headers = subMap(s.Headers, sub)
+	slices.Sort(missing) // maps are read in random order
 	return out, missing
 }
 
