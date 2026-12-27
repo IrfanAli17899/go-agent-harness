@@ -77,8 +77,8 @@ func (c *Client) Stream(ctx context.Context, req llm.Request, onDelta func(llm.K
 		if size += len(sc.Bytes()); size > maxStream {
 			return nil, fmt.Errorf("stream over %d bytes", maxStream)
 		}
-		data, found := strings.CutPrefix(sc.Text(), "data: ")
-		if !found {
+		data, found := strings.CutPrefix(sc.Text(), "data:")
+		if !found || strings.TrimSpace(data) == "" {
 			continue
 		}
 
